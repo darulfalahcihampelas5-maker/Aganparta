@@ -19,8 +19,8 @@ import {
   where,
   onSnapshot,
 } from "firebase/firestore";
-import { dbGetDocs as getDocs, dbGetDoc as getDoc, dbSetDoc as setDoc, dbDeleteDoc as deleteDoc, isFirebaseQuotaExhausted, setFirebaseQuotaExhausted, isSupabaseQuotaExhausted, setSupabaseQuotaExhausted, checkAndClearQuotaOnRecovery, checkSupabaseHealth, SupabaseHealthInfo, getFinalGradesForExam } from "../lib/supabaseSync";
-import { OperationType, handleFirestoreError, getLocalCache, setLocalCache, clearTeacherCaches } from "../lib/firestoreUtils";
+import { dbGetDocs as getDocs, dbGetDoc as getDoc, dbSetDoc as setDoc, dbDeleteDoc as deleteDoc, isFirebaseQuotaExhausted, setFirebaseQuotaExhausted, isSupabaseQuotaExhausted, setSupabaseQuotaExhausted, checkAndClearQuotaOnRecovery, checkSupabaseHealth, SupabaseHealthInfo, getFinalGradesForExam, syncSubmissionsIncremental, subscribeToSubmissions } from "../lib/supabaseSync";
+import { OperationType, handleFirestoreError, getLocalCache, setLocalCache, getPersistentCache, getPersistentCacheEntry, clearTeacherCaches } from "../lib/firestoreUtils";
 import { googleSignIn } from "../lib/googleAuth";
 import { fetchWithRetry } from "../lib/fetchWithRetry";
 import {
@@ -1211,6 +1211,7 @@ export default function DashboardTeacher() {
   const [kisiTitle, setKisiTitle] = useState("");
   const [kisiCategory, setKisiCategory] = useState("PTS");
   const [kisiBab, setKisiBab] = useState("");
+  const [selectedKisiBabs, setSelectedKisiBabs] = useState<string[]>([]);
   const [kisiLingkupMateri, setKisiLingkupMateri] = useState("");
   const [kisiKelasRef, setKisiKelasRef] = useState("SEMUA_KELAS");
   const [selectedKisiClasses, setSelectedKisiClasses] = useState<string[]>(["SEMUA_KELAS"]);
@@ -1218,8 +1219,16 @@ export default function DashboardTeacher() {
   const [kisiNotes, setKisiNotes] = useState("");
   const [kisiMateriTitle, setKisiMateriTitle] = useState("");
   const [kisiMateriText, setKisiMateriText] = useState("");
+  const [selectedKisiMateriIds, setSelectedKisiMateriIds] = useState<string[]>([]);
   const [kisiMateriFile, setKisiMateriFile] = useState<File | null>(null);
   const [isGeneratingKisiFromMateri, setIsGeneratingKisiFromMateri] = useState(false);
+
+  const kisiBabOptions = useMemo(() => {
+    const customChaps = (chaptersList || [])
+      .map((c: any) => String(c?.name || "").trim())
+      .filter((name: string) => name && !INFORMATIKA_X_CHAPTERS.includes(name));
+    return Array.from(new Set([...INFORMATIKA_X_CHAPTERS, ...customChaps]));
+  }, [chaptersList]);
   const [kisiClassModal, setKisiClassModal] = useState<{
     isOpen: boolean;
     item: any | null;
@@ -1728,6 +1737,30 @@ export default function DashboardTeacher() {
   const [isRefreshingSubmissions, setIsRefreshingSubmissions] = useState(false);
   const [isSavingGrade, setIsSavingGrade] = useState(false);
 
+  const hydrateDeferredSubmissionFile = async (sub: any) => {
+    if (!sub?.id || !sub?.hasDeferredFileUrl || sub?.fileUrl) return sub;
+    try {
+      const snap = await getDoc(doc(db, "submissions", String(sub.id)));
+      if (snap && snap.exists()) {
+        const fullData = { id: snap.id, ...(snap.data() as any), hasDeferredFileUrl: false };
+        setSubmissionsList((prev) => {
+          const updated = prev.map((item) =>
+            String(item.id) === String(sub.id) ? { ...item, ...fullData } : item
+          );
+          setLocalCache("firas_cache_submissions", updated);
+          return updated;
+        });
+        setSelectedSubmission((prev: any) =>
+          prev && String(prev.id) === String(sub.id) ? { ...prev, ...fullData } : prev
+        );
+        return fullData;
+      }
+    } catch (err) {
+      console.warn("Gagal memuat lampiran tertunda:", err);
+    }
+    return sub;
+  };
+
   const handleRefreshSubmissions = async () => {
     setIsRefreshingSubmissions(true);
     try {
@@ -1843,8 +1876,16 @@ export default function DashboardTeacher() {
         ).catch(() => {});
       }
 
-      localStorage.removeItem("firas_cache_final_grades");
-      fetchTeacherData(false);
+      setFinalGradesList((prev) => {
+        const updated = prev.filter((g) => {
+          const sameExam = g.assignmentId === examId || g.examId === examId || (g.id && g.id.startsWith(`${examId}_`));
+          if (!sameExam) return true;
+          if (targetNisn === "ALL") return false;
+          return !isSameNisn(g.nisn, targetNisn);
+        });
+        setLocalCache("firas_cache_final_grades", updated);
+        return updated;
+      });
       setExamToReset(null);
       showAlert(
         "Berhasil",
@@ -1883,8 +1924,11 @@ export default function DashboardTeacher() {
             },
             { merge: true }
           ).catch(() => {});
-          localStorage.removeItem("firas_cache_final_grades");
-          fetchTeacherData(false);
+          setFinalGradesList((prev) => {
+            const updated = prev.filter((g) => g.id !== gradeId);
+            setLocalCache("firas_cache_final_grades", updated);
+            return updated;
+          });
           showAlert("Berhasil", "Status ujian siswa telah reset.", "alert");
         } catch (error) {
           console.warn("Gagal reset ujian:", error);
@@ -1927,6 +1971,9 @@ export default function DashboardTeacher() {
       ...submission,
       suggestedGrade: calculatedGrade,
     });
+    if (submission?.hasDeferredFileUrl && !submission?.fileUrl) {
+      void hydrateDeferredSubmissionFile(submission);
+    }
     setGradeValue(initialScore);
 
     // Rejection note stays in "Alasan / Catatan Perbaikan *" so teacher knows why it was rejected
@@ -2219,8 +2266,6 @@ export default function DashboardTeacher() {
 
       setIsGradingModalOpen(false);
       setSelectedSubmission(null);
-      localStorage.removeItem("firas_cache_submissions");
-      localStorage.removeItem("firas_cache_final_grades");
     } catch (error) {
       handleFirestoreError(
         error,
@@ -2384,7 +2429,7 @@ export default function DashboardTeacher() {
       await Promise.allSettled([
         // 1. Classes (rarely changes, always cache first unless missing or forceRefresh)
         (async () => {
-          const cachedClasses = !forceRefresh && getLocalCache<any[]>("firas_cache_classes", 12 * 60 * 60 * 1000);
+          const cachedClasses = !forceRefresh && await getPersistentCache<any[]>("firas_cache_classes", 12 * 60 * 60 * 1000);
           if (cachedClasses && cachedClasses.length > 0) {
             setClassesList(cachedClasses);
           } else {
@@ -2403,7 +2448,7 @@ export default function DashboardTeacher() {
 
         // 2. Students (rarely changes, always cache first unless missing or forceRefresh)
         (async () => {
-          const rawCachedStudents = !forceRefresh && getLocalCache<any[]>("firas_cache_students", 12 * 60 * 60 * 1000);
+          const rawCachedStudents = !forceRefresh && await getPersistentCache<any[]>("firas_cache_students", 12 * 60 * 60 * 1000);
           const cachedStudents = Array.isArray(rawCachedStudents)
             ? rawCachedStudents.filter((s: any) => s && (s.displayName || s.studentName) && s.kelas)
             : null;
@@ -2433,7 +2478,7 @@ export default function DashboardTeacher() {
                 setStudentsList(studs);
                 setLocalCache("firas_cache_students", studs);
               } else {
-                const rawFallback = getLocalCache<any[]>("firas_cache_students", Infinity);
+                const rawFallback = await getPersistentCache<any[]>("firas_cache_students", Infinity);
                 const fallbackCached = Array.isArray(rawFallback)
                   ? rawFallback.filter((s: any) => s && (s.displayName || s.studentName) && s.kelas)
                   : null;
@@ -2443,7 +2488,7 @@ export default function DashboardTeacher() {
               }
             } catch (e) {
               console.warn("Failed fetching students:", e);
-              const rawFallback = getLocalCache<any[]>("firas_cache_students", Infinity);
+              const rawFallback = await getPersistentCache<any[]>("firas_cache_students", Infinity);
               const fallbackCached = Array.isArray(rawFallback)
                 ? rawFallback.filter((s: any) => s && (s.displayName || s.studentName) && s.kelas)
                 : null;
@@ -2456,7 +2501,7 @@ export default function DashboardTeacher() {
 
         // 3. Assignments
         (async () => {
-          const cachedAssignments = !forceRefresh && getLocalCache<any[]>("firas_cache_assignments_v2", 15 * 60 * 1000);
+          const cachedAssignments = !forceRefresh && await getPersistentCache<any[]>("firas_cache_assignments_v2", 30 * 60 * 1000);
           if (cachedAssignments && cachedAssignments.length > 0) {
             setAssignmentsList(cachedAssignments);
           } else {
@@ -2477,31 +2522,47 @@ export default function DashboardTeacher() {
           }
         })(),
 
-        // 4. Submissions (TTL 10 minutes on background refreshes to prevent repeated 1.4 MB full scans)
+        // 4. Submissions (IndexedDB persistent cache + incremental delta sync to prevent 4MB full scans)
         (async () => {
-          const cachedSubmissions = !forceRefresh && getLocalCache<any[]>("firas_cache_submissions", 10 * 60 * 1000);
-          if (cachedSubmissions && cachedSubmissions.length > 0) {
-            setSubmissionsList(cachedSubmissions);
-          } else {
+          const cachedEntry = !forceRefresh
+            ? await getPersistentCacheEntry<any[]>("firas_cache_submissions", 24 * 60 * 60 * 1000)
+            : null;
+          if (cachedEntry && Array.isArray(cachedEntry.data) && cachedEntry.data.length > 0) {
+            setSubmissionsList(cachedEntry.data);
+            // If fresh (< 30 min) and live WebSocket is active, skip network request completely
+            if (Date.now() - cachedEntry.timestamp < 30 * 60 * 1000) {
+              return;
+            }
             try {
-              const snap = await getDocs(collection(db, "submissions"));
-              const subs = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
-              trackUsage(snap.size, 0);
-              setSubmissionsList(subs);
-              setLocalCache("firas_cache_submissions", subs);
-            } catch (e: any) {
-              console.warn("Failed fetching submissions directly:", e);
-              const stale = getLocalCache<any[]>("firas_cache_submissions", 24 * 60 * 60 * 1000);
-              if (stale && stale.length > 0) {
-                setSubmissionsList(stale);
+              const delta = await syncSubmissionsIncremental(cachedEntry.data, cachedEntry.timestamp);
+              if (delta.submissions.length > 0) {
+                setSubmissionsList(delta.submissions);
+                setLocalCache("firas_cache_submissions", delta.submissions);
               }
+              return;
+            } catch (deltaErr) {
+              console.warn("Incremental submissions sync fallback:", deltaErr);
+              return;
+            }
+          }
+          try {
+            const snap = await getDocs(collection(db, "submissions"));
+            const subs = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+            trackUsage(snap.size, 0);
+            setSubmissionsList(subs);
+            setLocalCache("firas_cache_submissions", subs);
+          } catch (e: any) {
+            console.warn("Failed fetching submissions directly:", e);
+            const stale = await getPersistentCache<any[]>("firas_cache_submissions", 7 * 24 * 60 * 60 * 1000);
+            if (stale && stale.length > 0) {
+              setSubmissionsList(stale);
             }
           }
         })(),
 
-        // 5. Final Grades (Honor 15-min TTL cache unless forceRefresh to avoid 1.3 MB re-downloads on every teacher action)
+        // 5. Final Grades (30-min persistent IndexedDB cache backed by Supabase Realtime stream)
         (async () => {
-          const cachedFinalGrades = !forceRefresh && getLocalCache<any[]>("firas_cache_final_grades", 15 * 60 * 1000);
+          const cachedFinalGrades = !forceRefresh && await getPersistentCache<any[]>("firas_cache_final_grades", 30 * 60 * 1000);
           if (cachedFinalGrades && cachedFinalGrades.length > 0) {
             setFinalGradesList(cachedFinalGrades);
             return;
@@ -2514,7 +2575,7 @@ export default function DashboardTeacher() {
             }
           } catch (e) {
             console.warn("Failed fetching final grades:", e);
-            const staleGrades = getLocalCache<any[]>("firas_cache_final_grades", 24 * 60 * 60 * 1000);
+            const staleGrades = await getPersistentCache<any[]>("firas_cache_final_grades", 7 * 24 * 60 * 60 * 1000);
             if (staleGrades && staleGrades.length > 0) {
               setFinalGradesList(staleGrades);
             }
@@ -2523,7 +2584,7 @@ export default function DashboardTeacher() {
 
         // 6. Chapters
         (async () => {
-          const cachedChapters = !forceRefresh && getLocalCache<any[]>("firas_cache_chapters", 24 * 60 * 60 * 1000);
+          const cachedChapters = !forceRefresh && await getPersistentCache<any[]>("firas_cache_chapters", 24 * 60 * 60 * 1000);
           if (cachedChapters && cachedChapters.length > 0) {
             setChaptersList(cachedChapters);
           } else {
@@ -2540,9 +2601,9 @@ export default function DashboardTeacher() {
           }
         })(),
 
-        // 7. Exams (Merge Supabase + Firestore via getExams with 15-min TTL cache)
+        // 7. Exams (Merge Supabase + Firestore via getExams with 30-min persistent cache)
         (async () => {
-          const cachedExams = !forceRefresh && getLocalCache<any[]>("firas_cache_exams_v2", 15 * 60 * 1000);
+          const cachedExams = !forceRefresh && await getPersistentCache<any[]>("firas_cache_exams_v2", 30 * 60 * 1000);
           if (cachedExams && cachedExams.length > 0) {
             setExamsList(cachedExams);
             return;
@@ -2559,7 +2620,7 @@ export default function DashboardTeacher() {
             setLocalCache("firas_cache_exams_v2", exams);
           } catch (e) {
             console.warn("Failed fetching exams:", e);
-            const staleExams = getLocalCache<any[]>("firas_cache_exams_v2", 24 * 60 * 60 * 1000);
+            const staleExams = await getPersistentCache<any[]>("firas_cache_exams_v2", 7 * 24 * 60 * 60 * 1000);
             if (staleExams && staleExams.length > 0) {
               setExamsList(staleExams);
             }
@@ -2593,7 +2654,7 @@ export default function DashboardTeacher() {
 
         // 9. Absensi
         (async () => {
-          const cachedAbsensi = !forceRefresh && getLocalCache<any[]>("firas_cache_absensi", 15 * 60 * 1000);
+          const cachedAbsensi = !forceRefresh && await getPersistentCache<any[]>("firas_cache_absensi", 30 * 60 * 1000);
           if (cachedAbsensi && cachedAbsensi.length > 0) {
             setAbsensiList(cachedAbsensi);
           } else {
@@ -2720,6 +2781,27 @@ export default function DashboardTeacher() {
       });
     });
 
+    // Real-time Supabase subscription for Submissions (Zero REST egress)
+    const unsubscribeSubmissions = subscribeToSubmissions((ev) => {
+      setSubmissionsList((prevSubs) => {
+        let updated: any[];
+        if (ev.type === "delete") {
+          updated = prevSubs.filter((s) => String(s.id) !== String(ev.id));
+        } else if (ev.item) {
+          const idx = prevSubs.findIndex((s) => String(s.id) === String(ev.id));
+          if (idx >= 0) {
+            updated = prevSubs.map((s, i) => (i === idx ? { ...s, ...ev.item } : s));
+          } else {
+            updated = [ev.item, ...prevSubs];
+          }
+        } else {
+          return prevSubs;
+        }
+        setLocalCache("firas_cache_submissions", updated);
+        return updated;
+      });
+    });
+
     // Real-time listener for grading rubric changes
     let unsubscribeRubric = () => {};
     if (!isFirebaseQuotaExhausted()) {
@@ -2758,6 +2840,7 @@ export default function DashboardTeacher() {
     return () => {
       clearTimeout(maxLoadingTimer);
       unsubscribeGrades();
+      unsubscribeSubmissions();
       unsubscribeRubric();
     };
   }, []);
@@ -3764,6 +3847,76 @@ export default function DashboardTeacher() {
       .filter(Boolean);
   };
 
+  const resolveKisiBabOption = (rawBab: string, options: string[]): string => {
+    const clean = String(rawBab || "").trim();
+    if (!clean) return "";
+    if (options.includes(clean)) return clean;
+    const lower = clean.toLowerCase();
+    const matched = options.find((opt) => {
+      const optLower = opt.toLowerCase();
+      const withoutPrefix = optLower.replace(/^bab\s*\d+\s*:\s*/i, "").trim();
+      const withoutAcronym = withoutPrefix.replace(/\s*\([^)]*\)$/, "").trim();
+      return optLower === lower || withoutPrefix === lower || withoutAcronym === lower;
+    });
+    return matched || clean;
+  };
+
+  const handleSetKisiBabs = (nextBabs: string[]) => {
+    const unique = Array.from(new Set(nextBabs.map((b) => String(b || "").trim()).filter(Boolean)));
+    setSelectedKisiBabs(unique);
+    setKisiBab(unique.join(", "));
+    if (!editingKisiId && (!kisiTitle.trim() || kisiTitle.startsWith("Kisi-Kisi "))) {
+      setKisiTitle(`Kisi-Kisi ${kisiCategory} ${userSettings?.subjectName || "Informatika"}`);
+    }
+  };
+
+  const handleToggleKisiBab = (babName: string) => {
+    if (selectedKisiBabs.includes(babName)) {
+      handleSetKisiBabs(selectedKisiBabs.filter((b) => b !== babName));
+    } else {
+      handleSetKisiBabs([...selectedKisiBabs, babName]);
+    }
+  };
+
+  const handleUpdateKisiMateriSelection = (nextIds: string[]) => {
+    const uniqueIds = Array.from(new Set(nextIds));
+    setSelectedKisiMateriIds(uniqueIds);
+    const pickedMaterials = materialsList.filter((m) => uniqueIds.includes(m.id));
+    const combinedTitles = pickedMaterials
+      .map((m) => String(m.title || "").trim())
+      .filter(Boolean)
+      .join(", ");
+    setKisiMateriTitle(combinedTitles);
+
+    const combinedTexts = pickedMaterials
+      .map((m) => {
+        const t = String(m.title || "").trim();
+        const d = String(m.description || "").trim();
+        if (pickedMaterials.length === 1) return d;
+        return d ? `• ${t}: ${d}` : `• ${t}`;
+      })
+      .filter(Boolean)
+      .join("\n");
+    setKisiMateriText(combinedTexts);
+
+    const babsFromMaterials = pickedMaterials
+      .map((m) => resolveKisiBabOption(String(m.bab || "").trim(), kisiBabOptions))
+      .filter(Boolean);
+    if (babsFromMaterials.length > 0) {
+      const mergedBabs = Array.from(new Set([...selectedKisiBabs, ...babsFromMaterials]));
+      setSelectedKisiBabs(mergedBabs);
+      setKisiBab(mergedBabs.join(", "));
+    }
+
+    if (!kisiDriveUrl.trim()) {
+      const firstDrive = pickedMaterials.find((m) => String(m.driveUrl || "").trim())?.driveUrl;
+      if (firstDrive) setKisiDriveUrl(firstDrive);
+    }
+    if (!editingKisiId && (!kisiTitle.trim() || kisiTitle.startsWith("Kisi-Kisi ")) && pickedMaterials.length > 0) {
+      setKisiTitle(`Kisi-Kisi ${kisiCategory} ${userSettings?.subjectName || "Informatika"}`);
+    }
+  };
+
   const handleGenerateKisiFromMateri = async () => {
     if (!kisiMateriTitle.trim() && !kisiMateriText.trim() && !kisiMateriFile) {
       showAlert(
@@ -3849,7 +4002,10 @@ export default function DashboardTeacher() {
       const normalizedKelas = finalTargetClasses.includes("SEMUA_KELAS")
         ? "SEMUA_KELAS"
         : finalTargetClasses.join(", ");
-      const finalBab = kisiBab.trim() || "Informatika Fase E";
+      const finalBab =
+        selectedKisiBabs.length > 0
+          ? selectedKisiBabs.join(", ")
+          : kisiBab.trim() || "Informatika Fase E";
       const finalLingkup = kisiLingkupMateri.trim() || kisiMateriTitle.trim() || deriveKisiLingkupFromNotes(kisiNotes, finalBab);
 
       const newItem = {
@@ -3857,6 +4013,8 @@ export default function DashboardTeacher() {
         title: stripBabAndLingkupFromKisiTitle(kisiTitle.trim()),
         category: kisiCategory || "PTS",
         bab: finalBab,
+        babList: selectedKisiBabs,
+        materiIds: selectedKisiMateriIds,
         materiTitle: kisiMateriTitle.trim(),
         materiText: kisiMateriText.trim(),
         lingkupMateri: finalLingkup,
@@ -3886,9 +4044,11 @@ export default function DashboardTeacher() {
       setKisiTitle("");
       setKisiCategory("PTS");
       setKisiBab("");
+      setSelectedKisiBabs([]);
       setKisiLingkupMateri("");
       setKisiMateriTitle("");
       setKisiMateriText("");
+      setSelectedKisiMateriIds([]);
       setKisiMateriFile(null);
       setKisiKelasRef("SEMUA_KELAS");
       setSelectedKisiClasses(["SEMUA_KELAS"]);
@@ -3917,10 +4077,42 @@ export default function DashboardTeacher() {
 
   const handleEditKisiKisiItem = (item: any) => {
     const parsedClasses = parseKisiTargetClasses(item);
+    let restoredBabs: string[] = [];
+    if (Array.isArray(item.babList) && item.babList.length > 0) {
+      restoredBabs = item.babList.map((b: string) => resolveKisiBabOption(b, kisiBabOptions)).filter(Boolean);
+    } else if (item.bab) {
+      const rawBab = String(item.bab).trim();
+      if (rawBab === "Gabungan Materi Semester Ganjil (Bab 1 - Bab 4)") {
+        restoredBabs = INFORMATIKA_X_CHAPTERS.slice(0, 4);
+      } else if (rawBab === "Gabungan Materi Semester Genap (Bab 5 - Bab 9)") {
+        restoredBabs = INFORMATIKA_X_CHAPTERS.slice(4, 9);
+      } else if (rawBab !== "Informatika Fase E") {
+        restoredBabs = rawBab
+          .split(",")
+          .map((part) => resolveKisiBabOption(part, kisiBabOptions))
+          .filter(Boolean);
+      }
+    }
+
+    let restoredMateriIds: string[] = [];
+    if (Array.isArray(item.materiIds) && item.materiIds.length > 0) {
+      restoredMateriIds = item.materiIds;
+    } else if (item.materiTitle && materialsList.length > 0) {
+      const lowerTitles = String(item.materiTitle)
+        .split(",")
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean);
+      restoredMateriIds = materialsList
+        .filter((m) => lowerTitles.includes(String(m.title || "").trim().toLowerCase()))
+        .map((m) => m.id);
+    }
+
     setEditingKisiId(item.id);
     setKisiTitle(item.title || "");
     setKisiCategory(item.category || "PTS");
-    setKisiBab(item.bab || "");
+    setSelectedKisiBabs(Array.from(new Set(restoredBabs)));
+    setKisiBab(restoredBabs.length > 0 ? restoredBabs.join(", ") : item.bab || "");
+    setSelectedKisiMateriIds(restoredMateriIds);
     setKisiMateriTitle(item.materiTitle || "");
     setKisiMateriText(item.materiText || "");
     setKisiMateriFile(null);
@@ -4146,73 +4338,88 @@ export default function DashboardTeacher() {
   useEffect(() => {
     if (activeMenu === "manajemen-nilai" && activeNilaiTab === "cek-tugas") {
       let cancelled = false;
-      const staleCached = getLocalCache<any[]>("firas_cache_submissions", 24 * 60 * 60 * 1000);
-      if (staleCached && staleCached.length > 0 && submissionsList.length === 0) {
-        setSubmissionsList(staleCached);
-      }
+      (async () => {
+        const cachedEntry = await getPersistentCacheEntry<any[]>("firas_cache_submissions", 24 * 60 * 60 * 1000);
+        if (cancelled) return;
 
-      const freshCached = getLocalCache<any[]>("firas_cache_submissions", 2 * 60 * 1000);
-      if (!freshCached) {
-        getDocs(collection(db, "submissions"))
-          .then((snap) => {
-            if (cancelled) return;
-            const subs = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
-            if (subs.length > 0) {
-              setSubmissionsList(subs);
-              setLocalCache("firas_cache_submissions", subs);
+        if (cachedEntry && cachedEntry.data.length > 0) {
+          if (submissionsList.length === 0) {
+            setSubmissionsList(cachedEntry.data);
+          }
+          // Skip network if synced within last 15 min (Realtime WebSocket handles live uploads)
+          if (Date.now() - cachedEntry.timestamp < 15 * 60 * 1000) {
+            return;
+          }
+          try {
+            const delta = await syncSubmissionsIncremental(cachedEntry.data, cachedEntry.timestamp);
+            if (!cancelled && delta.submissions.length > 0) {
+              setSubmissionsList(delta.submissions);
+              setLocalCache("firas_cache_submissions", delta.submissions);
             }
-          })
-          .catch((err) => {
-            const msg = err?.message?.toLowerCase() || String(err).toLowerCase();
-            if (msg.includes("quota") || msg.includes("resource-exhausted") || msg.includes("exceeded")) {
-              setFirebaseQuotaExhausted(true);
-              window.dispatchEvent(new CustomEvent("firestore-quota-exceeded"));
-            }
-          });
-      }
+            return;
+          } catch {
+            return;
+          }
+        }
+
+        try {
+          const snap = await getDocs(collection(db, "submissions"));
+          if (cancelled) return;
+          const subs = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+          if (subs.length > 0) {
+            setSubmissionsList(subs);
+            setLocalCache("firas_cache_submissions", subs);
+          }
+        } catch (err: any) {
+          const msg = err?.message?.toLowerCase() || String(err).toLowerCase();
+          if (msg.includes("quota") || msg.includes("resource-exhausted") || msg.includes("exceeded")) {
+            setFirebaseQuotaExhausted(true);
+            window.dispatchEvent(new CustomEvent("firestore-quota-exceeded"));
+          }
+        }
+      })();
       return () => {
         cancelled = true;
       };
     }
 
-    // Pull latest exam & assignment grades when opening Buku Nilai (using TTL cache & throttled refresh to preserve cloud quota)
+    // Pull latest exam & assignment grades when opening Buku Nilai (using IndexedDB persistent TTL cache)
     if (activeMenu === "manajemen-nilai" && activeNilaiTab === "rekapitulasi") {
       let cancelled = false;
-      let lastRekapPullAt = 0;
-      const pullRekapLatest = (includeExams = false) => {
-        const now = Date.now();
-        if (now - lastRekapPullAt < 5 * 60 * 1000) return;
-        lastRekapPullAt = now;
+      (async () => {
+        const cachedGrades = await getPersistentCache<any[]>("firas_cache_final_grades", 15 * 60 * 1000);
+        if (cancelled) return;
+        if (cachedGrades && cachedGrades.length > 0) {
+          if (finalGradesList.length === 0) {
+            setFinalGradesList(cachedGrades);
+          }
+          return;
+        }
 
-        const needExams = includeExams && !getLocalCache<any[]>("firas_cache_exams_v2", 30 * 60 * 1000);
-        Promise.all([
-          getFinalGrades(),
-          needExams ? getExams() : Promise.resolve(null),
-        ])
-          .then(([grades, exams]) => {
-            if (cancelled) return;
-            if (Array.isArray(grades) && grades.length > 0) {
-              setFinalGradesList(grades);
-              setLocalCache("firas_cache_final_grades", grades);
-            }
-            if (Array.isArray(exams) && exams.length > 0) {
-              const sorted = [...exams].sort((a: any, b: any) => {
-                const dateA = new Date(a.createdAt || 0).getTime();
-                const dateB = new Date(b.createdAt || 0).getTime();
-                return dateB - dateA;
-              });
-              setExamsList(sorted);
-              setLocalCache("firas_cache_exams_v2", sorted);
-            }
-          })
-          .catch((err) => {
-            console.warn("Gagal menyegarkan data Buku Nilai:", err);
-          });
-      };
-
-      if (!getLocalCache<any[]>("firas_cache_final_grades", 5 * 60 * 1000)) {
-        pullRekapLatest(true);
-      }
+        try {
+          const needExams = !(await getPersistentCache<any[]>("firas_cache_exams_v2", 30 * 60 * 1000));
+          const [grades, exams] = await Promise.all([
+            getFinalGrades(),
+            needExams ? getExams() : Promise.resolve(null),
+          ]);
+          if (cancelled) return;
+          if (Array.isArray(grades) && grades.length > 0) {
+            setFinalGradesList(grades);
+            setLocalCache("firas_cache_final_grades", grades);
+          }
+          if (Array.isArray(exams) && exams.length > 0) {
+            const sorted = [...exams].sort((a: any, b: any) => {
+              const dateA = new Date(a.createdAt || 0).getTime();
+              const dateB = new Date(b.createdAt || 0).getTime();
+              return dateB - dateA;
+            });
+            setExamsList(sorted);
+            setLocalCache("firas_cache_exams_v2", sorted);
+          }
+        } catch (err) {
+          console.warn("Gagal menyegarkan data Buku Nilai:", err);
+        }
+      })();
 
       return () => {
         cancelled = true;
@@ -10551,7 +10758,13 @@ export default function DashboardTeacher() {
                                         {/* Card Actions */}
                                         <div className="px-6 py-4 bg-slate-50/80 border-t border-slate-100 flex items-center justify-between gap-3">
                                           <button
-                                            onClick={() => setExpandedSubmissionId(isExpanded ? null : (sub.id || `sub-${idx}`))}
+                                            onClick={() => {
+                                              const nextId = isExpanded ? null : (sub.id || `sub-${idx}`);
+                                              setExpandedSubmissionId(nextId);
+                                              if (nextId && sub?.hasDeferredFileUrl && !sub?.fileUrl) {
+                                                void hydrateDeferredSubmissionFile(sub);
+                                              }
+                                            }}
                                             className="text-xs font-extrabold text-slate-600 hover:text-slate-900 flex items-center gap-1.5 transition-colors"
                                           >
                                             {isExpanded ? (
@@ -11990,8 +12203,10 @@ export default function DashboardTeacher() {
                           setKisiTitle("");
                           setKisiCategory("PTS");
                           setKisiBab("");
+                          setSelectedKisiBabs([]);
                           setKisiMateriTitle("");
                           setKisiMateriText("");
+                          setSelectedKisiMateriIds([]);
                           setKisiMateriFile(null);
                           setKisiLingkupMateri("");
                           setKisiKelasRef("SEMUA_KELAS");
@@ -12083,65 +12298,104 @@ export default function DashboardTeacher() {
 
                                 <div className="space-y-2.5">
                                   <label className="block text-xs font-bold text-slate-600 ml-0.5">
-                                    2. Referensi Bab Pelajaran (Opsional)
+                                    2. Judul Kisi-Kisi Soal <span className="text-rose-500">*</span>
                                   </label>
-                                  <select
-                                    value={
-                                      [
-                                        ...INFORMATIKA_X_CHAPTERS,
-                                        "Gabungan Materi Semester Ganjil (Bab 1 - Bab 4)",
-                                        "Gabungan Materi Semester Genap (Bab 5 - Bab 9)",
-                                        ...chaptersList.map((c) => c.name).filter(Boolean),
-                                      ].includes(kisiBab)
-                                        ? kisiBab
-                                        : kisiBab
-                                        ? "__CUSTOM__"
-                                        : ""
-                                    }
-                                    onChange={(e) => {
-                                      const val = e.target.value;
-                                      if (val === "__CUSTOM__") return;
-                                      setKisiBab(val);
-                                      if (!editingKisiId && (!kisiTitle.trim() || kisiTitle.startsWith("Kisi-Kisi "))) {
-                                        setKisiTitle(`Kisi-Kisi ${kisiCategory} Informatika`);
-                                      }
-                                    }}
-                                    className="block w-full rounded-2xl bg-slate-50 border border-slate-200 px-5 py-3.5 text-sm font-bold text-slate-900 focus:bg-white focus:border-[#85cc00] focus:ring-4 focus:ring-[#85cc00]/10 transition-all outline-none appearance-none cursor-pointer"
-                                  >
-                                    <option value="">-- Pilih Bab Pelajaran --</option>
-                                    {INFORMATIKA_X_CHAPTERS.map((chap, idx) => (
-                                      <option key={`kisi-chap-${idx}`} value={chap}>
-                                        {chap}
-                                      </option>
-                                    ))}
-                                    <option value="Gabungan Materi Semester Ganjil (Bab 1 - Bab 4)">
-                                      Gabungan Materi Semester Ganjil (Bab 1 - Bab 4)
-                                    </option>
-                                    <option value="Gabungan Materi Semester Genap (Bab 5 - Bab 9)">
-                                      Gabungan Materi Semester Genap (Bab 5 - Bab 9)
-                                    </option>
-                                    {chaptersList.map((c, idx) =>
-                                      c.name && !INFORMATIKA_X_CHAPTERS.includes(c.name) ? (
-                                        <option key={`kisi-dl-${c.id || idx}`} value={c.name}>
-                                          {c.name}
-                                        </option>
-                                      ) : null
-                                    )}
-                                  </select>
+                                  <input
+                                    type="text"
+                                    value={kisiTitle}
+                                    onChange={(e) => setKisiTitle(e.target.value)}
+                                    placeholder="Contoh: Kisi-Kisi PTS Informatika"
+                                    className="block w-full rounded-2xl bg-slate-50 border border-slate-200 px-5 py-3.5 text-sm font-bold text-slate-900 focus:bg-white focus:border-[#85cc00] focus:ring-4 focus:ring-[#85cc00]/10 transition-all outline-none"
+                                  />
                                 </div>
                               </div>
 
-                              <div className="space-y-2.5">
-                                <label className="block text-xs font-bold text-slate-600 ml-0.5">
-                                  3. Judul Kisi-Kisi Soal <span className="text-rose-500">*</span>
-                                </label>
-                                <input
-                                  type="text"
-                                  value={kisiTitle}
-                                  onChange={(e) => setKisiTitle(e.target.value)}
-                                  placeholder="Contoh: Kisi-Kisi PTS Informatika"
-                                  className="block w-full rounded-2xl bg-slate-50 border border-slate-200 px-5 py-3.5 text-sm font-bold text-slate-900 focus:bg-white focus:border-[#85cc00] focus:ring-4 focus:ring-[#85cc00]/10 transition-all outline-none"
-                                />
+                              {/* 3. Multi-Select Referensi Bab Pelajaran */}
+                              <div className="space-y-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <label className="block text-xs font-bold text-slate-600 ml-0.5">
+                                    3. Referensi Bab Pelajaran (Checklist — Bisa Memilih Beberapa Bab)
+                                  </label>
+                                  <span className="text-xs font-bold text-teal-700 tabular-nums">
+                                    {selectedKisiBabs.length === 0
+                                      ? "Belum Ada Bab Dipilih (Opsional)"
+                                      : `${selectedKisiBabs.length} Bab Dipilih`}
+                                  </span>
+                                </div>
+                                <div className="p-4 sm:p-5 bg-slate-50 border border-slate-200 rounded-2xl space-y-3">
+                                  <div className="flex flex-wrap items-center justify-between gap-3">
+                                    <div className="flex items-center gap-3">
+                                      <input
+                                        id="kisi-form-bab-all"
+                                        type="checkbox"
+                                        checked={
+                                          kisiBabOptions.length > 0 &&
+                                          kisiBabOptions.every((b) => selectedKisiBabs.includes(b))
+                                        }
+                                        onChange={(e) => {
+                                          if (e.target.checked) {
+                                            handleSetKisiBabs(kisiBabOptions);
+                                          } else {
+                                            handleSetKisiBabs([]);
+                                          }
+                                        }}
+                                        className="w-4 h-4 rounded border-slate-300 text-[#85cc00] focus:ring-[#85cc00] cursor-pointer"
+                                      />
+                                      <label htmlFor="kisi-form-bab-all" className="text-sm font-bold text-slate-900 cursor-pointer select-none">
+                                        Pilih Semua Bab
+                                      </label>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSetKisiBabs(INFORMATIKA_X_CHAPTERS.slice(0, 4))}
+                                        className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:border-teal-400 text-[11px] font-bold text-slate-700 cursor-pointer transition-colors"
+                                      >
+                                        Sem. Ganjil (Bab 1–4)
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSetKisiBabs(INFORMATIKA_X_CHAPTERS.slice(4, 9))}
+                                        className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:border-teal-400 text-[11px] font-bold text-slate-700 cursor-pointer transition-colors"
+                                      >
+                                        Sem. Genap (Bab 5–9)
+                                      </button>
+                                      {selectedKisiBabs.length > 0 && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleSetKisiBabs([])}
+                                          className="px-2.5 py-1 rounded-lg bg-white border border-rose-200 hover:bg-rose-50 text-[11px] font-bold text-rose-600 cursor-pointer transition-colors"
+                                        >
+                                          Reset Bab
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div className="h-[1px] bg-slate-200" />
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                                    {kisiBabOptions.map((chap, idx) => {
+                                      const isChecked = selectedKisiBabs.includes(chap);
+                                      return (
+                                        <label
+                                          key={`kisi-form-bab-${idx}`}
+                                          className={`flex items-start gap-2.5 p-2.5 rounded-xl border transition-colors cursor-pointer select-none ${
+                                            isChecked
+                                              ? "bg-white border-teal-500 text-slate-900 shadow-2xs"
+                                              : "bg-white/60 border-slate-200 text-slate-600 hover:bg-white"
+                                          }`}
+                                        >
+                                          <input
+                                            type="checkbox"
+                                            checked={isChecked}
+                                            onChange={() => handleToggleKisiBab(chap)}
+                                            className="w-4 h-4 mt-0.5 shrink-0 rounded border-slate-300 text-teal-600 focus:ring-teal-500 cursor-pointer"
+                                          />
+                                          <span className="text-xs font-bold leading-snug">{chap}</span>
+                                        </label>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
                               </div>
 
                               {/* Blok Materi yang Akan Di-Up */}
@@ -12152,7 +12406,7 @@ export default function DashboardTeacher() {
                                       Materi yang Akan Di-Up / Diujikan
                                     </h4>
                                     <p className="text-[11px] text-slate-500 font-medium mt-0.5">
-                                      Pilih materi ajar yang sudah di-up atau unggah ringkasan/PDF materi agar Ruang Lingkup Materi &amp; Tujuan IPK tersusun otomatis dan lengkap.
+                                      Centang satu atau beberapa materi ajar yang sudah di-up, atau tulis/unggah PDF materi agar Ruang Lingkup Materi &amp; Tujuan IPK tersusun otomatis.
                                     </p>
                                   </div>
                                   <button
@@ -12170,49 +12424,108 @@ export default function DashboardTeacher() {
                                   </button>
                                 </div>
 
-                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                  {materialsList.length > 0 && (
-                                    <div className="space-y-1.5">
-                                      <label className="block text-[11px] font-bold text-slate-600">
-                                        Ambil dari Materi Ajar yang Sudah Di-Up (Opsional)
-                                      </label>
-                                      <select
-                                        value=""
-                                        onChange={(e) => {
-                                          const picked = materialsList.find((m) => m.id === e.target.value);
-                                          if (!picked) return;
-                                          setKisiMateriTitle(picked.title || "");
-                                          if (picked.bab && !kisiBab) setKisiBab(picked.bab);
-                                          if (picked.description) setKisiMateriText(picked.description);
-                                          if (picked.driveUrl && !kisiDriveUrl.trim()) setKisiDriveUrl(picked.driveUrl);
-                                          if (!kisiTitle.trim()) {
-                                            setKisiTitle(`Kisi-Kisi ${kisiCategory} ${userSettings?.subjectName || "Informatika"}`);
-                                          }
-                                        }}
-                                        className="block w-full rounded-xl bg-white border border-slate-200 px-3.5 py-2.5 text-xs font-bold text-slate-900 focus:border-[#85cc00] outline-none cursor-pointer"
-                                      >
-                                        <option value="">-- Pilih Materi Terdaftar ({materialsList.length}) --</option>
-                                        {materialsList.map((m, i) => (
-                                          <option key={`kisi-pick-mat-${m.id || i}`} value={m.id}>
-                                            {m.title} {m.kelasRef ? `(Kelas ${m.kelasRef})` : ""}
-                                          </option>
-                                        ))}
-                                      </select>
+                                {/* Checklist Multi-Select Materi Terdaftar */}
+                                <div className="space-y-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <label className="block text-[11px] font-bold text-slate-600">
+                                      Ambil dari Materi Ajar yang Sudah Di-Up (Checklist — Bisa Memilih Beberapa Materi)
+                                    </label>
+                                    <span className="text-[11px] font-bold text-teal-700 tabular-nums">
+                                      {selectedKisiMateriIds.length > 0
+                                        ? `${selectedKisiMateriIds.length} Materi Dipilih`
+                                        : `${materialsList.length} Materi Tersedia`}
+                                    </span>
+                                  </div>
+                                  {materialsList.length > 0 ? (
+                                    <div className="p-3.5 bg-white border border-slate-200 rounded-xl space-y-2.5">
+                                      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                                        <div className="flex items-center gap-2.5">
+                                          <input
+                                            id="kisi-form-materi-all"
+                                            type="checkbox"
+                                            checked={
+                                              materialsList.length > 0 &&
+                                              materialsList.every((m) => selectedKisiMateriIds.includes(m.id))
+                                            }
+                                            onChange={(e) => {
+                                              if (e.target.checked) {
+                                                handleUpdateKisiMateriSelection(materialsList.map((m) => m.id));
+                                              } else {
+                                                handleUpdateKisiMateriSelection([]);
+                                              }
+                                            }}
+                                            className="w-4 h-4 rounded border-slate-300 text-[#85cc00] focus:ring-[#85cc00] cursor-pointer"
+                                          />
+                                          <label htmlFor="kisi-form-materi-all" className="text-xs font-bold text-slate-800 cursor-pointer select-none">
+                                            Pilih Semua Materi ({materialsList.length})
+                                          </label>
+                                        </div>
+                                        {selectedKisiMateriIds.length > 0 && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleUpdateKisiMateriSelection([])}
+                                            className="text-[11px] font-bold text-rose-600 hover:text-rose-700 cursor-pointer"
+                                          >
+                                            Bersihkan Pilihan
+                                          </button>
+                                        )}
+                                      </div>
+                                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
+                                        {materialsList.map((m, i) => {
+                                          const isChecked = selectedKisiMateriIds.includes(m.id);
+                                          return (
+                                            <label
+                                              key={`kisi-chk-mat-${m.id || i}`}
+                                              className={`flex items-start gap-2.5 p-2.5 rounded-xl border transition-colors cursor-pointer select-none ${
+                                                isChecked
+                                                  ? "bg-teal-50/50 border-teal-500 text-slate-900 shadow-2xs"
+                                                  : "bg-slate-50/60 border-slate-200 text-slate-600 hover:bg-white"
+                                              }`}
+                                            >
+                                              <input
+                                                type="checkbox"
+                                                checked={isChecked}
+                                                onChange={(e) => {
+                                                  const nextIds = e.target.checked
+                                                    ? [...selectedKisiMateriIds, m.id]
+                                                    : selectedKisiMateriIds.filter((id) => id !== m.id);
+                                                  handleUpdateKisiMateriSelection(nextIds);
+                                                }}
+                                                className="w-4 h-4 mt-0.5 shrink-0 rounded border-slate-300 text-teal-600 focus:ring-teal-500 cursor-pointer"
+                                              />
+                                              <div className="min-w-0">
+                                                <p className="text-xs font-bold text-slate-900 leading-snug break-words">
+                                                  {m.title}
+                                                </p>
+                                                {(m.bab || m.kelasRef) && (
+                                                  <p className="text-[10px] font-medium text-slate-500 truncate mt-0.5">
+                                                    {[m.bab, m.kelasRef ? `Kelas ${m.kelasRef}` : ""].filter(Boolean).join(" · ")}
+                                                  </p>
+                                                )}
+                                              </div>
+                                            </label>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <div className="p-3 rounded-xl bg-white border border-dashed border-slate-200 text-[11px] font-medium text-slate-500">
+                                      Belum ada materi ajar terdaftar di menu Materi. Anda tetap dapat menuliskan judul atau rangkuman materi di bawah.
                                     </div>
                                   )}
+                                </div>
 
-                                  <div className="space-y-1.5">
-                                    <label className="block text-[11px] font-bold text-slate-600">
-                                      Judul Materi yang Akan Di-Up / Diujikan
-                                    </label>
-                                    <input
-                                      type="text"
-                                      value={kisiMateriTitle}
-                                      onChange={(e) => setKisiMateriTitle(e.target.value)}
-                                      placeholder="Contoh: Arsitektur Sistem Komputer & Perangkat Keras CPU"
-                                      className="block w-full rounded-xl bg-white border border-slate-200 px-3.5 py-2.5 text-xs font-bold text-slate-900 focus:border-[#85cc00] outline-none"
-                                    />
-                                  </div>
+                                <div className="space-y-1.5">
+                                  <label className="block text-[11px] font-bold text-slate-600">
+                                    Judul Materi yang Akan Di-Up / Diujikan
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={kisiMateriTitle}
+                                    onChange={(e) => setKisiMateriTitle(e.target.value)}
+                                    placeholder="Contoh: Arsitektur Sistem Komputer & Perangkat Keras CPU"
+                                    className="block w-full rounded-xl bg-white border border-slate-200 px-3.5 py-2.5 text-xs font-bold text-slate-900 focus:border-[#85cc00] outline-none"
+                                  />
                                 </div>
 
                                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -12408,23 +12721,25 @@ export default function DashboardTeacher() {
                               <div className="pt-6 border-t border-slate-100 flex justify-end gap-3">
                                 <button
                                   type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setActiveKisiTab("daftar");
-                                    setEditingKisiId(null);
-                                    setKisiTitle("");
-                                    setKisiCategory("PTS");
-                                    setKisiBab("");
-                                    setKisiMateriTitle("");
-                                    setKisiMateriText("");
-                                    setKisiMateriFile(null);
-                                    setKisiLingkupMateri("");
-                                    setKisiKelasRef("SEMUA_KELAS");
-                                    setSelectedKisiClasses(["SEMUA_KELAS"]);
-                                    setKisiDriveUrl("");
-                                    setKisiNotes("");
-                                    setKisiSaveMessage({ text: "", type: "" });
-                                  }}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setActiveKisiTab("daftar");
+                                      setEditingKisiId(null);
+                                      setKisiTitle("");
+                                      setKisiCategory("PTS");
+                                      setKisiBab("");
+                                      setSelectedKisiBabs([]);
+                                      setKisiMateriTitle("");
+                                      setKisiMateriText("");
+                                      setSelectedKisiMateriIds([]);
+                                      setKisiMateriFile(null);
+                                      setKisiLingkupMateri("");
+                                      setKisiKelasRef("SEMUA_KELAS");
+                                      setSelectedKisiClasses(["SEMUA_KELAS"]);
+                                      setKisiDriveUrl("");
+                                      setKisiNotes("");
+                                      setKisiSaveMessage({ text: "", type: "" });
+                                    }}
                                   className="px-6 py-3.5 rounded-2xl border border-slate-200 text-slate-600 font-bold text-xs uppercase tracking-wider hover:bg-slate-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                                 >
                                   Batal
@@ -12483,8 +12798,10 @@ export default function DashboardTeacher() {
                                 setKisiTitle("");
                                 setKisiCategory("PTS");
                                 setKisiBab("");
+                                setSelectedKisiBabs([]);
                                 setKisiMateriTitle("");
                                 setKisiMateriText("");
+                                setSelectedKisiMateriIds([]);
                                 setKisiMateriFile(null);
                                 setKisiLingkupMateri("");
                                 setKisiKelasRef("SEMUA_KELAS");
@@ -14113,36 +14430,97 @@ export default function DashboardTeacher() {
                                   />
                                 </div>
 
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                  <div className="space-y-1.5">
+                                <div className="space-y-2">
+                                  <div className="flex items-center justify-between gap-2">
                                     <label className="block text-[10px] font-black uppercase tracking-widest text-slate-500">
-                                      Bab / Cakupan Materi
+                                      Bab / Cakupan Materi (Bisa Pilih Beberapa)
                                     </label>
-                                    <input
-                                      type="text"
-                                      value={kisiBab}
-                                      onChange={(e) => setKisiBab(e.target.value)}
-                                      placeholder="Misal: Bab 1 - Bab 4"
-                                      className="block w-full rounded-xl border-2 border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs font-semibold text-slate-900 outline-none focus:bg-white focus:border-teal-600"
-                                    />
+                                    <span className="text-[10px] font-bold text-teal-700 tabular-nums">
+                                      {selectedKisiBabs.length} Dipilih
+                                    </span>
                                   </div>
-                                  <div className="space-y-1.5">
-                                    <label className="block text-[10px] font-black uppercase tracking-widest text-slate-500">
-                                      Target Kelas
-                                    </label>
-                                    <select
-                                      value={kisiKelasRef}
-                                      onChange={(e) => setKisiKelasRef(e.target.value)}
-                                      className="block w-full rounded-xl border-2 border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs font-bold text-slate-900 outline-none focus:bg-white focus:border-teal-600 cursor-pointer"
-                                    >
-                                      <option value="SEMUA_KELAS">Semua Kelas</option>
-                                      {classesList.map((cls, idx) => (
-                                        <option key={`kisi-cls-${cls.id || idx}`} value={cls.name}>
-                                          Kelas {cls.name}
-                                        </option>
-                                      ))}
-                                    </select>
+                                  <div className="p-3 rounded-xl border-2 border-slate-200 bg-slate-50 max-h-40 overflow-y-auto space-y-1.5">
+                                    {kisiBabOptions.map((chap, idx) => {
+                                      const isChecked = selectedKisiBabs.includes(chap);
+                                      return (
+                                        <label
+                                          key={`exam-kisi-bab-${idx}`}
+                                          className={`flex items-start gap-2 p-2 rounded-lg border text-xs font-semibold cursor-pointer select-none transition-colors ${
+                                            isChecked
+                                              ? "bg-white border-teal-500 text-slate-900"
+                                              : "bg-white/60 border-slate-200 text-slate-600 hover:bg-white"
+                                          }`}
+                                        >
+                                          <input
+                                            type="checkbox"
+                                            checked={isChecked}
+                                            onChange={() => handleToggleKisiBab(chap)}
+                                            className="w-3.5 h-3.5 mt-0.5 shrink-0 rounded border-slate-300 text-teal-600 focus:ring-teal-500 cursor-pointer"
+                                          />
+                                          <span className="leading-snug">{chap}</span>
+                                        </label>
+                                      );
+                                    })}
                                   </div>
+                                </div>
+
+                                {materialsList.length > 0 && (
+                                  <div className="space-y-2">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <label className="block text-[10px] font-black uppercase tracking-widest text-slate-500">
+                                        Materi Ajar Terdaftar (Bisa Pilih Beberapa)
+                                      </label>
+                                      <span className="text-[10px] font-bold text-teal-700 tabular-nums">
+                                        {selectedKisiMateriIds.length} Dipilih
+                                      </span>
+                                    </div>
+                                    <div className="p-3 rounded-xl border-2 border-slate-200 bg-slate-50 max-h-36 overflow-y-auto space-y-1.5">
+                                      {materialsList.map((m, idx) => {
+                                        const isChecked = selectedKisiMateriIds.includes(m.id);
+                                        return (
+                                          <label
+                                            key={`exam-kisi-mat-${m.id || idx}`}
+                                            className={`flex items-start gap-2 p-2 rounded-lg border text-xs font-semibold cursor-pointer select-none transition-colors ${
+                                              isChecked
+                                                ? "bg-white border-teal-500 text-slate-900"
+                                                : "bg-white/60 border-slate-200 text-slate-600 hover:bg-white"
+                                            }`}
+                                          >
+                                            <input
+                                              type="checkbox"
+                                              checked={isChecked}
+                                              onChange={(e) => {
+                                                const nextIds = e.target.checked
+                                                  ? [...selectedKisiMateriIds, m.id]
+                                                  : selectedKisiMateriIds.filter((id) => id !== m.id);
+                                                handleUpdateKisiMateriSelection(nextIds);
+                                              }}
+                                              className="w-3.5 h-3.5 mt-0.5 shrink-0 rounded border-slate-300 text-teal-600 focus:ring-teal-500 cursor-pointer"
+                                            />
+                                            <span className="leading-snug">{m.title}</span>
+                                          </label>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+
+                                <div className="space-y-1.5">
+                                  <label className="block text-[10px] font-black uppercase tracking-widest text-slate-500">
+                                    Target Kelas
+                                  </label>
+                                  <select
+                                    value={kisiKelasRef}
+                                    onChange={(e) => setKisiKelasRef(e.target.value)}
+                                    className="block w-full rounded-xl border-2 border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs font-bold text-slate-900 outline-none focus:bg-white focus:border-teal-600 cursor-pointer"
+                                  >
+                                    <option value="SEMUA_KELAS">Semua Kelas</option>
+                                    {classesList.map((cls, idx) => (
+                                      <option key={`kisi-cls-${cls.id || idx}`} value={cls.name}>
+                                        Kelas {cls.name}
+                                      </option>
+                                    ))}
+                                  </select>
                                 </div>
 
                                 <div className="space-y-1.5">
@@ -14184,15 +14562,19 @@ export default function DashboardTeacher() {
                                   {editingKisiId && (
                                     <button
                                       type="button"
-                                      onClick={() => {
-                                        setEditingKisiId(null);
-                                        setKisiTitle("");
-                                        setKisiCategory("PTS");
-                                        setKisiBab("");
-                                        setKisiKelasRef("SEMUA_KELAS");
-                                        setKisiDriveUrl("");
-                                        setKisiNotes("");
-                                      }}
+                                        onClick={() => {
+                                          setEditingKisiId(null);
+                                          setKisiTitle("");
+                                          setKisiCategory("PTS");
+                                          setKisiBab("");
+                                          setSelectedKisiBabs([]);
+                                          setKisiMateriTitle("");
+                                          setKisiMateriText("");
+                                          setSelectedKisiMateriIds([]);
+                                          setKisiKelasRef("SEMUA_KELAS");
+                                          setKisiDriveUrl("");
+                                          setKisiNotes("");
+                                        }}
                                       className="py-3 px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"
                                     >
                                       Batal

@@ -11,7 +11,6 @@ process.on("uncaughtException", (error) => {
 
 import path from "path";
 import fs from "fs";
-import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import { initializeApp } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
@@ -1626,19 +1625,6 @@ Instruksi Output:
     res.status(404).json({ error: `Route ${req.method} ${req.url} not found` });
   });
 
-  // Global error handler
-  app.use((err: any, req: any, res: any, next: any) => {
-    console.error("Global Error Handler:", err);
-    if (res.headersSent) {
-      return next(err);
-    }
-    const status = err.status || err.statusCode || 500;
-    res.status(status).json({ 
-      error: err.message || "Terjadi kesalahan internal pada server",
-      status
-    });
-  });
-
   // Health check endpoints for Cloud Run & deployment probes
   app.get("/health", (req, res) => {
     res.status(200).send("OK");
@@ -1653,28 +1639,44 @@ Instruksi Output:
   const isDevScript = process.env.npm_lifecycle_event === "dev";
   const isExplicitDev = process.env.NODE_ENV === "development" && isDevScript;
 
+  let viteInstance: any = null;
+  let viteMiddleware: any = null;
+  let viteReadyPromise: Promise<void> | null = null;
+
   // Use Vite middleware in dev or when dist/index.html does not exist yet
   if (isExplicitDev || !fs.existsSync(indexHtmlPath)) {
-    try {
-      const vite = await createViteServer({
-        server: { middlewareMode: true },
-        appType: "spa",
-      });
-      app.use(vite.middlewares);
-      console.log("[Server] Vite middleware mounted for dynamic development/fallback mode.");
-    } catch (e) {
-      console.warn("[Server] Vite middleware failed to initialize:", e);
+    viteReadyPromise = (async () => {
+      try {
+        const { createServer: createViteServer } = await import("vite");
+        const disableHmr = process.env.DISABLE_HMR === "true";
+        viteInstance = await createViteServer({
+          server: {
+            middlewareMode: true,
+            ...(disableHmr ? { hmr: false, ws: false, watch: null } : {}),
+          },
+          appType: "spa",
+        });
+        viteMiddleware = viteInstance.middlewares;
+        console.log("[Server] Vite middleware mounted for dynamic development/fallback mode.");
+      } catch (e) {
+        console.warn("[Server] Vite middleware failed to initialize:", e);
+      }
+    })();
+
+    app.use(async (req, res, next) => {
+      if (!viteMiddleware && viteReadyPromise) {
+        await viteReadyPromise;
+      }
+      if (viteMiddleware) {
+        return viteMiddleware(req, res, next);
+      }
       if (fs.existsSync(indexHtmlPath)) {
-        app.use(express.static(distPath));
-        app.get('*', (req, res) => {
+        return express.static(distPath)(req, res, () => {
           res.sendFile(indexHtmlPath);
         });
-      } else {
-        app.get('*', (req, res) => {
-          res.status(503).send("System build in progress. Please refresh shortly.");
-        });
       }
-    }
+      return res.status(503).send("System build in progress. Please refresh shortly.");
+    });
   } else {
     app.use(express.static(distPath));
     app.get('*', (req, res) => {
@@ -1686,6 +1688,19 @@ Instruksi Output:
     });
   }
 
+  // Global error handler
+  app.use((err: any, req: any, res: any, next: any) => {
+    console.error("Global Error Handler:", err);
+    if (res.headersSent) {
+      return next(err);
+    }
+    const status = err.status || err.statusCode || 500;
+    res.status(status).json({
+      error: err.message || "Terjadi kesalahan internal pada server",
+      status
+    });
+  });
+
   const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://0.0.0.0:${PORT} (mode: ${process.env.NODE_ENV || 'development'})`);
     console.log(`[Startup] Gemini API Key configured: ${!!process.env.GEMINI_API_KEY}`);
@@ -1693,6 +1708,26 @@ Instruksi Output:
 
   server.on("error", (err: any) => {
     console.error("[Server Listen Error]:", err);
+    if (err?.code === "EADDRINUSE") {
+      process.exit(1);
+    }
+  });
+
+  const gracefulShutdown = async () => {
+    try {
+      server.close();
+      if (viteInstance && typeof viteInstance.close === "function") {
+        await viteInstance.close();
+      }
+    } catch (_) {}
+    process.exit(0);
+  };
+
+  process.once("SIGTERM", () => {
+    void gracefulShutdown();
+  });
+  process.once("SIGINT", () => {
+    void gracefulShutdown();
   });
 }
 

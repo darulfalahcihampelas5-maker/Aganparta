@@ -1,7 +1,7 @@
 import { supabase, isSupabaseConfigured } from "./supabase";
 import { db } from "./firebase";
 import { doc, getDocs, collection, setDoc, getDoc, getDocsFromCache, getDocFromCache, deleteDoc } from "firebase/firestore";
-import { clearTeacherCaches } from "./firestoreUtils";
+import { clearTeacherCaches, getPersistentCache } from "./firestoreUtils";
 
 let isFirebaseDisabled = false;
 
@@ -684,12 +684,13 @@ const mergeGradeRecords = (existing: GradeItem | undefined, incoming: GradeItem)
 // 1. Fetch all Final Grades (Lightweight column projection by default to avoid pulling 3,600+ answers JSON blobs + in-flight deduplication)
 let inFlightFinalGrades: Promise<GradeItem[]> | null = null;
 let lastFinalGradesCache: { ts: number; includeAnswers: boolean; data: GradeItem[] } | null = null;
+let lastExamSessionsRecoveryTs = 0;
 
 export async function getFinalGrades(options?: { includeAnswers?: boolean; force?: boolean }): Promise<GradeItem[]> {
   const includeAnswers = Boolean(options?.includeAnswers);
   const force = Boolean(options?.force);
 
-  if (!force && lastFinalGradesCache && Date.now() - lastFinalGradesCache.ts < 15_000 && (!includeAnswers || lastFinalGradesCache.includeAnswers)) {
+  if (!force && lastFinalGradesCache && Date.now() - lastFinalGradesCache.ts < 3 * 60 * 1000 && (!includeAnswers || lastFinalGradesCache.includeAnswers)) {
     return lastFinalGradesCache.data;
   }
   if (!force && inFlightFinalGrades && !includeAnswers) {
@@ -855,11 +856,16 @@ export async function getFinalGrades(options?: { includeAnswers?: boolean; force
     }
   }
 
-  // 3. Recovery from completed exam_sessions (filtered to status = 'selesai' to minimize egress)
+  // 3. Recovery from completed exam_sessions (throttled to max once every 30 min unless force=true to save egress)
   const allSessionDocs: Array<{ id: string; data: any }> = [];
   let supaSessionsSucceeded = false;
+  const shouldRunSessionRecovery =
+    force ||
+    !supaGradesSucceeded ||
+    Date.now() - lastExamSessionsRecoveryTs > 30 * 60 * 1000;
 
-  if (isSupabaseConfigured && supabase && !isSupabaseQuotaExhausted()) {
+  if (shouldRunSessionRecovery && isSupabaseConfigured && supabase && !isSupabaseQuotaExhausted()) {
+    lastExamSessionsRecoveryTs = Date.now();
     try {
       let page = 0;
       const pageSize = 1000;
@@ -896,7 +902,7 @@ export async function getFinalGrades(options?: { includeAnswers?: boolean; force
     }
   }
 
-  if (!supaSessionsSucceeded) {
+  if (!supaSessionsSucceeded && shouldRunSessionRecovery) {
     let sessionsSnap: any = null;
     try {
       sessionsSnap = await getDocsFromCache(collection(db, "exam_sessions"));
@@ -1188,6 +1194,23 @@ export async function saveFinalGrade(grade: GradeItem): Promise<boolean> {
     }
   }
 
+  if ((supabaseSuccess || firestoreSuccess) && lastFinalGradesCache) {
+    const updatedItem: GradeItem = {
+      ...grade,
+      id: gradeId,
+      assignmentId: grade.assignmentId || grade.examId || targetId,
+      examId: grade.examId || grade.assignmentId || targetId,
+      nisn: cleanNisn,
+      ...(hasScore ? { nilai: Number(numericScore), score: Number(numericScore) } : {}),
+    };
+    const idx = lastFinalGradesCache.data.findIndex((g) => g.id === gradeId);
+    if (idx >= 0) {
+      lastFinalGradesCache.data[idx] = mergeGradeRecords(lastFinalGradesCache.data[idx], updatedItem);
+    } else {
+      lastFinalGradesCache.data = [updatedItem, ...lastFinalGradesCache.data];
+    }
+  }
+
   return supabaseSuccess || firestoreSuccess;
 }
 
@@ -1234,6 +1257,92 @@ export function subscribeToFinalGrades(
     };
   } catch (err) {
     console.warn("Supabase realtime subscription exception:", err);
+    return () => {};
+  }
+}
+
+// 4b. Real-time Subscription for Submissions (Zero REST Egress - WebSocket Stream)
+export function subscribeToSubmissions(
+  onSubmissionChange: (event: { type: "upsert" | "delete"; id: string; item?: any }) => void
+): () => void {
+  if (!isSupabaseConfigured || !supabase) {
+    return () => {};
+  }
+
+  try {
+    const channel = supabase
+      .channel("realtime_submissions")
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "app_collections",
+          filter: "collection_name=eq.submissions",
+        },
+        (payload: any) => {
+          if (payload.eventType === "DELETE") {
+            const oldDocId = payload.old?.doc_id || (typeof payload.old?.id === "string" ? payload.old.id.replace(/^submissions_/, "") : "");
+            if (oldDocId) {
+              onSubmissionChange({ type: "delete", id: oldDocId });
+            }
+            return;
+          }
+          const row = payload.new;
+          if (row?.doc_id && row?.data && typeof row.data === "object") {
+            onSubmissionChange({
+              type: "upsert",
+              id: row.doc_id,
+              item: { id: row.doc_id, ...row.data },
+            });
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  } catch (err) {
+    console.warn("Supabase submissions realtime exception:", err);
+    return () => {};
+  }
+}
+
+// 4c. Real-time Subscription for CBT Exam Sessions (Zero REST Egress - WebSocket Stream)
+export function subscribeToExamSessions(
+  examId: string,
+  onSessionChange: (session: any) => void
+): () => void {
+  if (!examId || !isSupabaseConfigured || !supabase) {
+    return () => {};
+  }
+
+  try {
+    const channel = supabase
+      .channel(`realtime_exam_sessions_${examId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "app_collections",
+          filter: "collection_name=eq.exam_sessions",
+        },
+        (payload: any) => {
+          const d = payload.new?.data;
+          if (d && d.examId === examId && d.nisn) {
+            onSessionChange(d);
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  } catch (err) {
+    console.warn("Supabase exam_sessions realtime exception:", err);
     return () => {};
   }
 }
@@ -1584,34 +1693,126 @@ export async function dbGetDocs(queryOrCollectionRef: any): Promise<any> {
             }
           }
 
-          let page = 0;
-          const pageSize = 1000;
-          let hadError = false;
-          while (true) {
-            let req = supabase
-              .from("app_collections")
-              .select("doc_id, data")
-              .eq("collection_name", collectionName);
-            if (pushedEqFilter) {
-              req = req.eq(`data->>${pushedEqFilter.field}`, pushedEqFilter.value);
-            } else if (pushedInFilter) {
-              req = req.in(`data->>${pushedInFilter.field}`, pushedInFilter.values);
+          const isBulkSubmissions =
+            collectionName === "submissions" && !pushedEqFilter && !pushedInFilter;
+
+          if (isBulkSubmissions) {
+            // Split bulk submissions query:
+            // A) Normal rows without huge inline Base64 data: URLs (~1.58 MB total)
+            // B) Legacy rows with inline data: Base64 fileUrl -> metadata-only projection (~1.8 KB vs 2.49 MB!)
+            let page = 0;
+            const pageSize = 1000;
+            let hadError = false;
+            const byDocId = new Map<string, any>();
+
+            while (true) {
+              const { data, error } = await supabase
+                .from("app_collections")
+                .select("doc_id, data")
+                .eq("collection_name", "submissions")
+                .or("data->>fileUrl.is.null,data->>fileUrl.not.like.data:%")
+                .range(page * pageSize, (page + 1) * pageSize - 1);
+              if (error) {
+                hadError = true;
+                if (isSupabaseQuotaError(error)) setSupabaseQuotaExhausted();
+                emitSupabaseHealthIssue(error);
+                break;
+              }
+              if (!data || data.length === 0) break;
+              fetchedData.push(...data);
+              data.forEach((row: any) => {
+                if (row?.doc_id) byDocId.set(row.doc_id, { doc_id: row.doc_id, data: row.data || {} });
+              });
+              if (data.length < pageSize) break;
+              page++;
+              if (page >= 10) break;
             }
-            const { data, error } = await req.range(page * pageSize, (page + 1) * pageSize - 1);
-            if (error) {
-              hadError = true;
-              if (isSupabaseQuotaError(error)) setSupabaseQuotaExhausted();
-              emitSupabaseHealthIssue(error);
-              break;
+
+            if (!hadError) {
+              const { data: base64Rows, error: bErr } = await supabase
+                .from("app_collections")
+                .select(
+                  "doc_id,assignmentId:data->>assignmentId,nisn:data->>nisn,studentName:data->>studentName,kelas:data->>kelas,status:data->>status,nilai:data->>nilai,submittedAt:data->>submittedAt,gradedAt:data->>gradedAt,updatedAt:data->>updatedAt,keterangan:data->>keterangan,rejectionReason:data->>rejectionReason,wasRejected:data->>wasRejected,materi:data->>materi,fileName:data->>fileName,resubmittedAt:data->>resubmittedAt,catatan:data->>catatan,studentNotes:data->>studentNotes,answerText:data->>answerText,keteranganSiswa:data->>keteranganSiswa,jawaban:data->>jawaban,isManualColumn:data->>isManualColumn,isArchivedByRetention:data->>isArchivedByRetention"
+                )
+                .eq("collection_name", "submissions")
+                .like("data->>fileUrl", "data:%")
+                .limit(500);
+
+              if (!bErr && Array.isArray(base64Rows) && base64Rows.length > 0) {
+                fetchedData.push(...base64Rows);
+                base64Rows.forEach((row: any) => {
+                  if (!row?.doc_id || byDocId.has(row.doc_id)) return;
+                  const parsedNilai =
+                    row.nilai !== null && row.nilai !== undefined && row.nilai !== "" && !Number.isNaN(Number(row.nilai))
+                      ? Number(row.nilai)
+                      : null;
+                  byDocId.set(row.doc_id, {
+                    doc_id: row.doc_id,
+                    data: {
+                      assignmentId: row.assignmentId || undefined,
+                      nisn: row.nisn || "",
+                      studentName: row.studentName || "",
+                      kelas: row.kelas || "",
+                      status: row.status || "",
+                      nilai: parsedNilai,
+                      submittedAt: row.submittedAt || undefined,
+                      gradedAt: row.gradedAt || undefined,
+                      updatedAt: row.updatedAt || undefined,
+                      keterangan: row.keterangan || "",
+                      rejectionReason: row.rejectionReason || "",
+                      wasRejected: row.wasRejected === "true",
+                      materi: row.materi || undefined,
+                      fileName: row.fileName || undefined,
+                      resubmittedAt: row.resubmittedAt || undefined,
+                      catatan: row.catatan || undefined,
+                      studentNotes: row.studentNotes || undefined,
+                      answerText: row.answerText || undefined,
+                      keteranganSiswa: row.keteranganSiswa || undefined,
+                      jawaban: row.jawaban || undefined,
+                      isManualColumn: row.isManualColumn === "true",
+                      isArchivedByRetention: row.isArchivedByRetention === "true",
+                      fileUrl: "",
+                      hasDeferredFileUrl: true,
+                    },
+                  });
+                });
+              }
             }
-            if (!data || data.length === 0) break;
-            fetchedData.push(...data);
-            if (data.length < pageSize) break;
-            page++;
-            if (page >= 10) break;
-          }
-          if (!hadError && fetchedData.length > 0) {
-            isSupabaseSuccess = true;
+
+            if (!hadError && byDocId.size > 0) {
+              fetchedData = Array.from(byDocId.values());
+              isSupabaseSuccess = true;
+            }
+          } else {
+            let page = 0;
+            const pageSize = 1000;
+            let hadError = false;
+            while (true) {
+              let req = supabase
+                .from("app_collections")
+                .select("doc_id, data")
+                .eq("collection_name", collectionName);
+              if (pushedEqFilter) {
+                req = req.eq(`data->>${pushedEqFilter.field}`, pushedEqFilter.value);
+              } else if (pushedInFilter) {
+                req = req.in(`data->>${pushedInFilter.field}`, pushedInFilter.values);
+              }
+              const { data, error } = await req.range(page * pageSize, (page + 1) * pageSize - 1);
+              if (error) {
+                hadError = true;
+                if (isSupabaseQuotaError(error)) setSupabaseQuotaExhausted();
+                emitSupabaseHealthIssue(error);
+                break;
+              }
+              if (!data || data.length === 0) break;
+              fetchedData.push(...data);
+              if (data.length < pageSize) break;
+              page++;
+              if (page >= 10) break;
+            }
+            if (!hadError && fetchedData.length > 0) {
+              isSupabaseSuccess = true;
+            }
           }
         }
 
@@ -1623,9 +1824,9 @@ export async function dbGetDocs(queryOrCollectionRef: any): Promise<any> {
           }));
           const filteredSupa = applyQueryFilters(collectionName, formatted, queryOrCollectionRef);
 
-          // For submissions, also merge any newer/unsynced records from Firestore so student uploads
-          // never go missing due to split writes between Supabase and Firestore.
-          if (collectionName === "submissions" && !isFirebaseDisabled && !isFirebaseQuotaExhausted()) {
+          // For scoped single-student submissions (nisnFilter), also merge Firestore if active.
+          // Skip full-collection Firestore scans on teacher bulk reads to avoid burning 2,957 Firebase reads per load.
+          if (collectionName === "submissions" && Boolean(nisnFilter) && !isFirebaseDisabled && !isFirebaseQuotaExhausted()) {
             try {
               const mergedMap = new Map<string, any>();
               const getSubTimestamp = (item: any) => {
@@ -1720,7 +1921,7 @@ export async function dbGetDocs(queryOrCollectionRef: any): Promise<any> {
     }
   }
 
-  // 3. Fallback to localStorage backup if available
+  // 3. Fallback to IndexedDB / localStorage backup if available
   if (collectionName) {
     try {
       const localKey =
@@ -1731,30 +1932,154 @@ export async function dbGetDocs(queryOrCollectionRef: any): Promise<any> {
           : collectionName === "exams"
           ? "firas_cache_exams_v2"
           : `firas_cache_${collectionName}`;
-      const rawCached = localStorage.getItem(localKey) || localStorage.getItem(`firas_cache_${collectionName}`);
-      if (rawCached) {
-        const parsed = JSON.parse(rawCached);
-        let items: any[] = [];
-        if (Array.isArray(parsed)) {
-          items = parsed;
-        } else if (parsed && typeof parsed === "object" && Array.isArray(parsed.data)) {
-          items = parsed.data;
-        }
 
-        if (items.length > 0) {
-          const filtered = applyQueryFilters(collectionName, items, queryOrCollectionRef);
-          const docs = filtered.map((item: any) => ({
-            id: item.id || item.nisn || item.docId,
-            exists: () => true,
-            data: () => item,
-          }));
-          return wrapSnapshot(docs);
+      let items: any[] = [];
+      const persistent = await getPersistentCache<any[]>(localKey, Infinity);
+      if (Array.isArray(persistent) && persistent.length > 0) {
+        items = persistent;
+      } else {
+        const rawCached = localStorage.getItem(localKey) || localStorage.getItem(`firas_cache_${collectionName}`);
+        if (rawCached) {
+          const parsed = JSON.parse(rawCached);
+          if (Array.isArray(parsed)) {
+            items = parsed;
+          } else if (parsed && typeof parsed === "object" && Array.isArray(parsed.data)) {
+            items = parsed.data;
+          }
         }
+      }
+
+      if (items.length > 0) {
+        const filtered = applyQueryFilters(collectionName, items, queryOrCollectionRef);
+        const docs = filtered.map((item: any) => ({
+          id: item.id || item.nisn || item.docId,
+          exists: () => true,
+          data: () => item,
+        }));
+        return wrapSnapshot(docs);
       }
     } catch (_) {}
   }
 
   return wrapSnapshot([]);
+}
+
+/**
+ * Incremental delta sync for submissions.
+ * When cached submissions exist (< 24h old), fetches ONLY rows modified since lastSyncMs
+ * (and excludes inline data: Base64 blobs), reducing repeat pulls from ~4 MB to ~0.7-5 KB!
+ */
+export async function syncSubmissionsIncremental(
+  existingSubs: any[],
+  sinceTimestampMs: number
+): Promise<{ submissions: any[]; updatedCount: number; didFullSync: boolean }> {
+  const canDelta =
+    isSupabaseConfigured &&
+    supabase &&
+    !isSupabaseQuotaExhausted() &&
+    Array.isArray(existingSubs) &&
+    existingSubs.length > 0 &&
+    sinceTimestampMs > 0 &&
+    Date.now() - sinceTimestampMs < 24 * 60 * 60 * 1000;
+
+  if (!canDelta || !supabase) {
+    const snap = await dbGetDocs(collection(db, "submissions"));
+    const subs = snap.docs.map((d: any) => ({ id: d.id, ...(typeof d.data === "function" ? d.data() : d) }));
+    return { submissions: subs, updatedCount: subs.length, didFullSync: true };
+  }
+
+  try {
+    const sinceIso = new Date(Math.max(0, sinceTimestampMs - 120_000)).toISOString();
+    const [normalRes, base64Res] = await Promise.all([
+      supabase
+        .from("app_collections")
+        .select("doc_id, data")
+        .eq("collection_name", "submissions")
+        .gte("updated_at", sinceIso)
+        .or("data->>fileUrl.is.null,data->>fileUrl.not.like.data:%")
+        .limit(1000),
+      supabase
+        .from("app_collections")
+        .select(
+          "doc_id,assignmentId:data->>assignmentId,nisn:data->>nisn,studentName:data->>studentName,kelas:data->>kelas,status:data->>status,nilai:data->>nilai,submittedAt:data->>submittedAt,gradedAt:data->>gradedAt,updatedAt:data->>updatedAt,keterangan:data->>keterangan,rejectionReason:data->>rejectionReason,wasRejected:data->>wasRejected,materi:data->>materi,fileName:data->>fileName,resubmittedAt:data->>resubmittedAt,catatan:data->>catatan,studentNotes:data->>studentNotes,answerText:data->>answerText,keteranganSiswa:data->>keteranganSiswa,jawaban:data->>jawaban,isManualColumn:data->>isManualColumn,isArchivedByRetention:data->>isArchivedByRetention"
+        )
+        .eq("collection_name", "submissions")
+        .gte("updated_at", sinceIso)
+        .like("data->>fileUrl", "data:%")
+        .limit(200),
+    ]);
+
+    if (normalRes.error) {
+      if (isSupabaseQuotaError(normalRes.error)) setSupabaseQuotaExhausted();
+      emitSupabaseHealthIssue(normalRes.error);
+      return { submissions: existingSubs, updatedCount: 0, didFullSync: false };
+    }
+
+    const normalRows = Array.isArray(normalRes.data) ? normalRes.data : [];
+    const base64Rows = !base64Res.error && Array.isArray(base64Res.data) ? base64Res.data : [];
+    trackSupabaseEgressPayload([...normalRows, ...base64Rows]);
+
+    if (normalRows.length === 0 && base64Rows.length === 0) {
+      return { submissions: existingSubs, updatedCount: 0, didFullSync: false };
+    }
+
+    const mergedMap = new Map<string, any>();
+    existingSubs.forEach((s: any) => {
+      if (s?.id) mergedMap.set(String(s.id), s);
+    });
+
+    normalRows.forEach((row: any) => {
+      if (row?.doc_id && row?.data) {
+        mergedMap.set(String(row.doc_id), { id: row.doc_id, ...row.data });
+      }
+    });
+
+    base64Rows.forEach((row: any) => {
+      if (!row?.doc_id) return;
+      const existing = mergedMap.get(String(row.doc_id));
+      const parsedNilai =
+        row.nilai !== null && row.nilai !== undefined && row.nilai !== "" && !Number.isNaN(Number(row.nilai))
+          ? Number(row.nilai)
+          : null;
+      mergedMap.set(String(row.doc_id), {
+        ...(existing || {}),
+        id: row.doc_id,
+        assignmentId: row.assignmentId || existing?.assignmentId,
+        nisn: row.nisn || existing?.nisn || "",
+        studentName: row.studentName || existing?.studentName || "",
+        kelas: row.kelas || existing?.kelas || "",
+        status: row.status || existing?.status || "",
+        nilai: parsedNilai,
+        submittedAt: row.submittedAt || existing?.submittedAt,
+        gradedAt: row.gradedAt || existing?.gradedAt,
+        updatedAt: row.updatedAt || existing?.updatedAt,
+        keterangan: row.keterangan || "",
+        rejectionReason: row.rejectionReason || "",
+        wasRejected: row.wasRejected === "true",
+        materi: row.materi || existing?.materi,
+        fileName: row.fileName || existing?.fileName,
+        resubmittedAt: row.resubmittedAt || existing?.resubmittedAt,
+        catatan: row.catatan || existing?.catatan,
+        studentNotes: row.studentNotes || existing?.studentNotes,
+        answerText: row.answerText || existing?.answerText,
+        keteranganSiswa: row.keteranganSiswa || existing?.keteranganSiswa,
+        jawaban: row.jawaban || existing?.jawaban,
+        isManualColumn: row.isManualColumn === "true",
+        isArchivedByRetention: row.isArchivedByRetention === "true",
+        fileUrl: existing?.fileUrl || "",
+        hasDeferredFileUrl: !existing?.fileUrl,
+      });
+    });
+
+    return {
+      submissions: Array.from(mergedMap.values()),
+      updatedCount: normalRows.length + base64Rows.length,
+      didFullSync: false,
+    };
+  } catch (err) {
+    if (isSupabaseQuotaError(err)) setSupabaseQuotaExhausted();
+    return { submissions: existingSubs, updatedCount: 0, didFullSync: false };
+  }
 }
 
 // Transparent read wrapper: getDoc replacement

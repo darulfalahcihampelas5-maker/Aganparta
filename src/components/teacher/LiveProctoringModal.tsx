@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { collection, getDocs as fsGetDocs, onSnapshot, query, where } from "firebase/firestore";
 import { db } from "../../lib/firebase";
-import { dbGetDocs, isFirebaseQuotaExhausted, saveFinalGrade, setFirebaseQuotaExhausted } from "../../lib/supabaseSync";
+import { dbGetDocs, isFirebaseQuotaExhausted, saveFinalGrade, setFirebaseQuotaExhausted, subscribeToExamSessions } from "../../lib/supabaseSync";
 import { isClassMatch, isExamForClass, isSameNisn } from "../../lib/gradeUtils";
 
 interface LiveProctoringModalProps {
@@ -277,15 +277,23 @@ export const LiveProctoringModal: React.FC<LiveProctoringModalProps> = ({
       }
     }
 
-    // Only poll periodically when tab is visible AND Firestore realtime listener is inactive/exhausted
+    // Real-time Supabase WebSocket listener for exam_sessions (Zero REST egress)
+    const unsubscribeSupa = subscribeToExamSessions(exam.id, (sessionData) => {
+      if (sessionData) {
+        mergeIntoSessionsMap([sessionData]);
+      }
+    });
+
+    // Only poll periodically when tab is visible AND Firestore realtime listener is inactive/exhausted (90s backup)
     const pollInterval = setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
       if (!isSnapshotHealthy || isFirebaseQuotaExhausted()) {
         loadFallbackSessions(false);
       }
-    }, 30000);
+    }, 90000);
     return () => {
       if (unsubscribe) unsubscribe();
+      unsubscribeSupa();
       clearInterval(pollInterval);
     };
   }, [isOpen, exam?.id]);

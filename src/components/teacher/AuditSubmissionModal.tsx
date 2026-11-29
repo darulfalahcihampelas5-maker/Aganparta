@@ -453,6 +453,16 @@ export const AuditSubmissionModal: React.FC<AuditSubmissionModalProps> = ({
                       Buka Tautan Jawaban <ExternalLink className="w-3.5 h-3.5" />
                     </a>
                   </div>
+                ) : submission?.hasDeferredFileUrl && !fileUrl ? (
+                  <div className="text-center p-8 space-y-3 text-slate-500">
+                    <div className="w-8 h-8 border-2 border-[#85cc00] border-t-transparent rounded-full animate-spin mx-auto" />
+                    <p className="text-sm font-bold text-slate-700">
+                      Memuat lampiran berkas dari server...
+                    </p>
+                    <p className="text-xs text-slate-400 max-w-xs mx-auto">
+                      Berkas berukuran besar dimuat hanya saat dibuka agar kuota egress Supabase tetap hemat.
+                    </p>
+                  </div>
                 ) : (
                   <div className="text-center p-8 space-y-2 text-slate-400">
                     <AlertCircle className="w-10 h-10 mx-auto text-slate-300" />
