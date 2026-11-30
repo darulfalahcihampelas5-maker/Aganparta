@@ -1131,7 +1131,23 @@ export async function getExams(force = false): Promise<ExamItem[]> {
   return inFlightExams;
 }
 
-// 3. Save a Final Grade (Saves to Supabase as primary AND Firestore as durable backup)
+function withFastBackupTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Firestore backup timeout")), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+// 3. Save a Final Grade (Saves to Supabase & Firestore in parallel without stalling UI)
 export async function saveFinalGrade(grade: GradeItem): Promise<boolean> {
   const targetId = grade.assignmentId || grade.examId || grade.alignmentId || "";
   const cleanNisn = String(grade.nisn || "").trim();
@@ -1142,10 +1158,37 @@ export async function saveFinalGrade(grade: GradeItem): Promise<boolean> {
   let supabaseSuccess = false;
   let firestoreSuccess = false;
 
-  // 1. Save to Supabase (Primary)
-  if (isSupabaseConfigured && supabase) {
+  const canUseSupabase = Boolean(isSupabaseConfigured && supabase && !isSupabaseQuotaExhausted());
+  const canUseFirestore = !isFirebaseDisabled && !isFirebaseQuotaExhausted();
+
+  const firestoreTask = canUseFirestore
+    ? (async () => {
+        try {
+          const finalRef = doc(db, "final_grades", gradeId);
+          const fsPayload = sanitizeForFirestore({
+            ...grade,
+            id: gradeId,
+            assignmentId: grade.assignmentId || grade.examId || targetId,
+            examId: grade.examId || grade.assignmentId || targetId,
+            nisn: cleanNisn,
+            ...(hasScore ? { nilai: Number(numericScore), score: Number(numericScore) } : {}),
+            updatedAt: grade.updatedAt || new Date().toISOString(),
+          });
+          await setDoc(finalRef, fsPayload, { merge: true });
+          firestoreSuccess = true;
+        } catch (err: any) {
+          if (err?.message?.includes("Quota") || err?.code === "resource-exhausted") {
+            setFirebaseQuotaExhausted(true);
+          } else {
+            console.warn("Firestore save grade error:", err);
+          }
+        }
+      })()
+    : Promise.resolve();
+
+  if (canUseSupabase) {
     try {
-      const { error } = await supabase.from("final_grades").upsert({
+      const { error } = await supabase!.from("final_grades").upsert({
         id: gradeId,
         exam_id: grade.examId || grade.assignmentId || targetId,
         assignment_id: grade.assignmentId || grade.examId || targetId,
@@ -1164,34 +1207,20 @@ export async function saveFinalGrade(grade: GradeItem): Promise<boolean> {
       if (!error) {
         supabaseSuccess = true;
       } else {
+        if (isSupabaseQuotaError(error)) setSupabaseQuotaExhausted(true);
         console.warn("Supabase save grade error:", error);
       }
     } catch (err) {
+      if (isSupabaseQuotaError(err)) setSupabaseQuotaExhausted(true);
       console.warn("Supabase save grade exception:", err);
     }
   }
 
-  // 2. Save to Firestore (Durable Backup)
-  if (!isFirebaseDisabled) {
-    try {
-      const finalRef = doc(db, "final_grades", gradeId);
-      const fsPayload = sanitizeForFirestore({
-        ...grade,
-        id: gradeId,
-        assignmentId: grade.assignmentId || grade.examId || targetId,
-        examId: grade.examId || grade.assignmentId || targetId,
-        nisn: cleanNisn,
-        ...(hasScore ? { nilai: Number(numericScore), score: Number(numericScore) } : {}),
-        updatedAt: grade.updatedAt || new Date().toISOString(),
-      });
-      await setDoc(finalRef, fsPayload, { merge: true });
-      firestoreSuccess = true;
-    } catch (err: any) {
-      if (err?.message?.includes("Quota") || err?.code === "resource-exhausted") {
-        isFirebaseDisabled = true;
-      }
-      console.warn("Firestore save grade error:", err);
-    }
+  // Only wait for Firestore if Supabase did not succeed; otherwise Firestore finishes silently in background
+  if (!supabaseSuccess) {
+    await firestoreTask;
+  } else {
+    void firestoreTask;
   }
 
   if ((supabaseSuccess || firestoreSuccess) && lastFinalGradesCache) {
@@ -2288,23 +2317,33 @@ export async function dbSetDoc(docRef: any, data: any, options?: any): Promise<v
     }
   }
 
-  // 2. Write to Firestore (Backup / Dual-Write)
-  try {
+  // 2. Write to Firestore (Backup / Dual-Write) — run in background when Supabase already saved
+  if (!isFirebaseDisabled && !isFirebaseQuotaExhausted()) {
+    const fsTask = (async () => {
+      try {
+        await setDoc(docRef, data, options);
+        firestoreSaved = true;
+      } catch (err: any) {
+        if (err?.message?.includes("Quota") || err?.code === "resource-exhausted") {
+          setFirebaseQuotaExhausted(true);
+          if (!supabaseSaved) {
+            throw new Error("Kuota server penyimpanan (Firebase & Supabase) sedang penuh. Silakan coba kirim ulang beberapa saat lagi.");
+          }
+        } else if (!supabaseSaved) {
+          throw err;
+        } else {
+          console.warn(`Firestore background backup failed for ${collectionName}/${docId}:`, err?.message || err);
+        }
+      }
+    })();
+    if (supabaseSaved) {
+      void fsTask;
+    } else {
+      await fsTask;
+    }
+  } else if (!supabaseSaved) {
     await setDoc(docRef, data, options);
     firestoreSaved = true;
-  } catch (err: any) {
-    if (err?.message?.includes("Quota") || err?.code === "resource-exhausted") {
-      setFirebaseQuotaExhausted(true);
-      if (supabaseSaved) {
-        console.warn(`Firestore write quota reached for ${collectionName}. Successfully synced to Supabase!`);
-      } else {
-        throw new Error("Kuota server penyimpanan (Firebase & Supabase) sedang penuh. Silakan coba kirim ulang beberapa saat lagi.");
-      }
-    } else if (!supabaseSaved) {
-      throw err;
-    } else {
-      console.warn(`Firestore write failed for ${collectionName}/${docId}, but saved to Supabase:`, err?.message || err);
-    }
   }
 
   if (!supabaseSaved && !firestoreSaved) {

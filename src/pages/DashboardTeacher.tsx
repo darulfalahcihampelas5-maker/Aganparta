@@ -13,6 +13,7 @@ import {
   addDoc,
   collection,
   getDocs as firestoreGetDocs,
+  setDoc as firestoreSetDoc,
   updateDoc,
   writeBatch,
   query,
@@ -588,22 +589,42 @@ export default function DashboardTeacher() {
         updatedAt: now,
       };
 
-      await setDoc(doc(db, "final_grades", fgId), fgData, { merge: true });
-      try {
-        saveFinalGrade(fgData);
-      } catch (_) {}
+      const subUpdatePayload = {
+        status: "sudah dinilai",
+        nilai: gradeVal,
+        fileUrl: null,
+        hasDeferredFileUrl: false,
+        feedback: newFeedback || "Dinilai langsung dari audit pengumpulan",
+        gradedAt: now,
+        updatedAt: now,
+      };
 
+      const canSupa = Boolean(isSupabaseConfigured && supabase && !isSupabaseQuotaExhausted());
+      const inlineTasks: Promise<any>[] = [saveFinalGrade(fgData)];
       if (sub.id) {
-        const subRef = doc(db, "submissions", sub.id);
-        await updateDoc(subRef, {
-          status: "sudah dinilai",
-          nilai: gradeVal,
-          fileUrl: null,
-          feedback: newFeedback || "Dinilai langsung dari audit pengumpulan",
-          gradedAt: now,
-          updatedAt: now
-        });
+        if (canSupa) {
+          inlineTasks.push(
+            Promise.resolve(
+              supabase!.from("app_collections").upsert({
+                id: `submissions_${sub.id}`,
+                collection_name: "submissions",
+                doc_id: sub.id,
+                data: { ...(sub || {}), ...subUpdatePayload },
+                updated_at: now,
+              })
+            ).catch(() => {})
+          );
+        }
+        if (!isFirebaseQuotaExhausted()) {
+          const fsTask = firestoreSetDoc(doc(db, "submissions", sub.id), subUpdatePayload, { merge: true }).catch(() => {});
+          if (canSupa) {
+            void fsTask;
+          } else {
+            inlineTasks.push(fsTask);
+          }
+        }
       }
+      await Promise.allSettled(inlineTasks);
 
       setFinalGradesList((prev: any[]) => {
         const idx = prev.findIndex(g => g.id === fgId || (g.assignmentId === assignmentId && g.nisn === nisn));
@@ -2084,10 +2105,12 @@ export default function DashboardTeacher() {
       async () => {
         setIsMassAuditing(true);
         try {
-          const batch = writeBatch(db);
           const now = new Date().toISOString();
           const updatedFinalGrades = [...finalGradesList];
           const updatedSubmissions = [...submissionsList];
+          const supaFgRows: any[] = [];
+          const supaSubRows: any[] = [];
+          const fsBatchOps: Array<{ type: "set" | "update"; ref: any; data: any }> = [];
 
           for (const sub of pendingSubmissions) {
             const assignmentId = sub.assignmentId || sub.assignment_id || sub.taskId || sub.id || "general_task";
@@ -2113,28 +2136,41 @@ export default function DashboardTeacher() {
               updatedAt: now,
             };
 
-            // 1. Create/Update final grade in Firestore
-            const gradeRef = doc(db, "final_grades", fgId);
-            batch.set(gradeRef, fgData, { merge: true });
+            supaFgRows.push({
+              id: fgId,
+              exam_id: assignmentId,
+              assignment_id: assignmentId,
+              nisn: sub.nisn || "",
+              student_name: sub.studentName || "",
+              kelas: sub.kelas || "",
+              nilai: 100,
+              score: 100,
+              submitted_at: now,
+              violation_count: 0,
+              answers: {},
+              is_remedial: false,
+              remedial_score: null,
+            });
+            fsBatchOps.push({ type: "set", ref: doc(db, "final_grades", fgId), data: fgData });
 
-            // Sync to Supabase in parallel
-            try {
-              saveFinalGrade(fgData);
-            } catch (_) {}
-
-            // 2. Update submission in Firestore
-            const subRef = doc(db, "submissions", sub.id);
             const subUpdate = {
               status: "sudah dinilai",
               nilai: 100,
               fileUrl: null,
+              hasDeferredFileUrl: false,
               keterangan: "Lulus Audit Massal",
               gradedAt: now,
               updatedAt: now,
             };
-            batch.update(subRef, subUpdate);
+            supaSubRows.push({
+              id: `submissions_${sub.id}`,
+              collection_name: "submissions",
+              doc_id: sub.id,
+              data: { ...(sub || {}), ...subUpdate },
+              updated_at: now,
+            });
+            fsBatchOps.push({ type: "update", ref: doc(db, "submissions", sub.id), data: subUpdate });
 
-            // Update in-memory collections
             const fgIdx = updatedFinalGrades.findIndex(g => g.id === fgId || (g.assignmentId === sub.assignmentId && g.nisn === sub.nisn));
             if (fgIdx >= 0) {
               updatedFinalGrades[fgIdx] = { ...updatedFinalGrades[fgIdx], ...fgData };
@@ -2148,7 +2184,45 @@ export default function DashboardTeacher() {
             }
           }
 
-          await batch.commit();
+          const canSupaMass = Boolean(isSupabaseConfigured && supabase && !isSupabaseQuotaExhausted());
+          const massTasks: Promise<any>[] = [];
+          if (canSupaMass) {
+            if (supaFgRows.length > 0) {
+              massTasks.push(Promise.resolve(supabase!.from("final_grades").upsert(supaFgRows)));
+            }
+            if (supaSubRows.length > 0) {
+              massTasks.push(Promise.resolve(supabase!.from("app_collections").upsert(supaSubRows)));
+            }
+          }
+
+          if (!isFirebaseQuotaExhausted() && fsBatchOps.length > 0) {
+            const fsMassTask = (async () => {
+              try {
+                for (let i = 0; i < fsBatchOps.length; i += 400) {
+                  const chunk = fsBatchOps.slice(i, i + 400);
+                  const batch = writeBatch(db);
+                  chunk.forEach((op) => {
+                    if (op.type === "set") batch.set(op.ref, op.data, { merge: true });
+                    else batch.update(op.ref, op.data);
+                  });
+                  await batch.commit();
+                }
+              } catch (err: any) {
+                if (err?.message?.includes("Quota") || err?.code === "resource-exhausted") {
+                  setFirebaseQuotaExhausted(true);
+                } else {
+                  console.warn("Firestore mass audit background warning:", err);
+                }
+              }
+            })();
+            if (canSupaMass) {
+              void fsMassTask;
+            } else {
+              massTasks.push(fsMassTask);
+            }
+          }
+
+          await Promise.allSettled(massTasks);
           setFinalGradesList(updatedFinalGrades);
           setSubmissionsList(updatedSubmissions);
           setLocalCache("firas_cache_final_grades", updatedFinalGrades);
@@ -2218,49 +2292,62 @@ export default function DashboardTeacher() {
           updatedAt: now,
         };
 
-        // 1. Create/Update final grade in Firestore
-        await setDoc(
-          doc(db, "final_grades", fgId),
-          fgData,
-          { merge: true },
-        );
-
-        // Save to Supabase
-        try {
-          await saveFinalGrade(fgData);
-        } catch (supaErr) {
-          console.warn("Supabase final grade save warning:", supaErr);
-        }
-
-        // 2. Update submission entry: update status, nilai, remove fileUrl to save space, and clear any previous rejection note
         const subUpdateData = {
           status: "sudah dinilai",
           nilai: finalScore,
           fileUrl: null, // Clear large image data to optimize storage
+          hasDeferredFileUrl: false,
           keterangan: (teacherNote || "").trim(),
           rejectionReason: "",
           wasRejected: false,
           gradedAt: now,
           updatedAt: now,
         };
-        await dbSetDoc(
-          doc(db, "submissions", selectedSubmission.id),
-          subUpdateData,
-          { merge: true },
-        );
-        if (isSupabaseConfigured && supabase) {
-          try {
-            await supabase.from("app_collections").upsert({
-              id: `submissions_${selectedSubmission.id}`,
-              collection_name: "submissions",
-              doc_id: selectedSubmission.id,
-              data: { ...(selectedSubmission || {}), ...subUpdateData },
-              updated_at: now
-            });
-          } catch (_) {}
+
+        const saveTasks: Promise<any>[] = [];
+
+        // 1. Save to final_grades (Supabase primary awaited, Firestore backgrounded)
+        saveTasks.push(saveFinalGrade(fgData));
+
+        // 2. Save submission update to Supabase directly using in-memory record (no slow SELECT download)
+        const canSupa = Boolean(isSupabaseConfigured && supabase && !isSupabaseQuotaExhausted());
+        if (canSupa) {
+          saveTasks.push(
+            Promise.resolve(
+              supabase!.from("app_collections").upsert({
+                id: `submissions_${selectedSubmission.id}`,
+                collection_name: "submissions",
+                doc_id: selectedSubmission.id,
+                data: { ...(selectedSubmission || {}), ...subUpdateData },
+                updated_at: now,
+              })
+            ).catch((err) => console.warn("Supabase submission upsert warning:", err))
+          );
         }
 
-        // 3. Immediately update in-memory state
+        // 3. Save submission update to Firestore backup in background when Supabase is active
+        if (!isFirebaseQuotaExhausted()) {
+          const fsSubWrite = firestoreSetDoc(
+            doc(db, "submissions", selectedSubmission.id),
+            subUpdateData,
+            { merge: true }
+          ).catch((err: any) => {
+            if (err?.message?.includes("Quota") || err?.code === "resource-exhausted") {
+              setFirebaseQuotaExhausted(true);
+            } else {
+              console.warn("Firestore submission update warning:", err);
+            }
+          });
+          if (canSupa) {
+            void fsSubWrite;
+          } else {
+            saveTasks.push(fsSubWrite);
+          }
+        }
+
+        await Promise.allSettled(saveTasks);
+
+        // 4. Immediately update in-memory state
         setFinalGradesList((prev) => {
           const idx = prev.findIndex(
             (g) => g.id === fgId || (g.assignmentId === selectedSubmission.assignmentId && g.nisn === selectedSubmission.nisn)
@@ -2291,11 +2378,34 @@ export default function DashboardTeacher() {
           gradedAt: now,
           updatedAt: now,
         };
-        await setDoc(
-          doc(db, "submissions", selectedSubmission.id),
-          subRejectData,
-          { merge: true },
-        );
+        const rejectTasks: Promise<any>[] = [];
+        const canSupa = Boolean(isSupabaseConfigured && supabase && !isSupabaseQuotaExhausted());
+        if (canSupa) {
+          rejectTasks.push(
+            Promise.resolve(
+              supabase!.from("app_collections").upsert({
+                id: `submissions_${selectedSubmission.id}`,
+                collection_name: "submissions",
+                doc_id: selectedSubmission.id,
+                data: { ...(selectedSubmission || {}), ...subRejectData },
+                updated_at: now,
+              })
+            ).catch((err) => console.warn("Supabase reject upsert warning:", err))
+          );
+        }
+        if (!isFirebaseQuotaExhausted()) {
+          const fsRejectWrite = firestoreSetDoc(
+            doc(db, "submissions", selectedSubmission.id),
+            subRejectData,
+            { merge: true }
+          ).catch(() => {});
+          if (canSupa) {
+            void fsRejectWrite;
+          } else {
+            rejectTasks.push(fsRejectWrite);
+          }
+        }
+        await Promise.allSettled(rejectTasks);
 
         setSubmissionsList((prev) => {
           const updated = prev.map((s) => (s.id === selectedSubmission.id ? { ...s, ...subRejectData } : s));
@@ -2978,6 +3088,11 @@ export default function DashboardTeacher() {
       const updatedFinalGrades = [...finalGradesList];
       const updatedSubmissions = [...submissionsList];
 
+      const nowIso = new Date().toISOString();
+      const supaFinalGradeRows: any[] = [];
+      const supaSubCollectionRows: any[] = [];
+      const fsOps: Array<{ ref: any; data: any }> = [];
+
       for (const key of keys) {
         const valStr = editedRekapGrades[key];
         const lastUnderscore = key.lastIndexOf("_");
@@ -3000,40 +3115,45 @@ export default function DashboardTeacher() {
           examObj?.publishedAt ||
           examObj?.createdAt;
 
-        // 1. Save to final_grades (Firestore & Supabase)
+        const stuObj = studentsList.find(s => s.nisn === nisn);
+
+        // 1. Prepare final_grades payload
         const fgId = `${colId}_${nisn}`;
         const fgData = {
           id: fgId,
           assignmentId: colId,
+          examId: colId,
           nisn: nisn,
+          studentName: stuObj?.displayName || stuObj?.studentName || stuObj?.name || "",
+          kelas: stuObj?.kelas || "",
           nilai: numVal,
+          score: numVal,
           title: colTitle,
           bab: colBab,
           type: examObj ? "CBT" : (asgObj?.type || "Tugas"),
           startDate: colStartDate,
           publishedAt: colStartDate,
           isManualColumn: Boolean(asgObj?.isManualColumn || examObj?.isManualColumn),
-          gradedAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
+          gradedAt: nowIso,
+          updatedAt: nowIso,
         };
 
-        // Save to Supabase for quota-free student real-time access
-        try {
-          await saveFinalGrade(fgData);
-        } catch (supaErr) {
-          console.warn("Supabase final grade save warning:", supaErr);
-        }
-
-        // Save to Firestore
-        try {
-          await setDoc(
-            doc(db, "final_grades", fgId),
-            fgData,
-            { merge: true }
-          );
-        } catch (fsErr) {
-          console.warn("Firestore final grade save warning:", fsErr);
-        }
+        supaFinalGradeRows.push({
+          id: fgId,
+          exam_id: colId,
+          assignment_id: colId,
+          nisn,
+          student_name: fgData.studentName,
+          kelas: fgData.kelas,
+          nilai: numVal,
+          score: numVal,
+          submitted_at: colStartDate || nowIso,
+          violation_count: 0,
+          answers: {},
+          is_remedial: false,
+          remedial_score: null,
+        });
+        fsOps.push({ ref: doc(db, "final_grades", fgId), data: fgData });
 
         // Update in-memory finalGradesList
         const existingFgIdx = updatedFinalGrades.findIndex(g => g.id === fgId || (g.assignmentId === colId && g.nisn === nisn));
@@ -3043,16 +3163,15 @@ export default function DashboardTeacher() {
           updatedFinalGrades.push(fgData);
         }
 
-        // 2. Also update or create submission in submissions collection so student dashboard gets sync
+        // 2. Prepare submission payload
         const subId = `SUB-${nisn}-${colId}`;
         const existingSubIdx = updatedSubmissions.findIndex(
           (s) => s.id === subId || (s.assignmentId === colId && s.nisn === nisn)
         );
         const existingSub = existingSubIdx >= 0 ? updatedSubmissions[existingSubIdx] : null;
         const targetSubId = existingSub?.id || subId;
-        const stuObj = studentsList.find(s => s.nisn === nisn);
-        const stName = existingSub?.studentName || stuObj?.displayName || stuObj?.studentName || stuObj?.name || "";
-        const stKelas = existingSub?.kelas || stuObj?.kelas || "";
+        const stName = existingSub?.studentName || fgData.studentName || "";
+        const stKelas = existingSub?.kelas || fgData.kelas || "";
 
         const subData = {
           id: targetSubId,
@@ -3062,23 +3181,22 @@ export default function DashboardTeacher() {
           kelas: stKelas,
           nilai: numVal,
           status: numVal !== null ? "sudah dinilai" : (existingSub?.status || "menunggu"),
-          submittedAt: existingSub?.submittedAt || colStartDate || new Date().toISOString(),
+          submittedAt: existingSub?.submittedAt || colStartDate || nowIso,
           startDate: colStartDate,
           publishedAt: colStartDate,
           isManualColumn: Boolean(asgObj?.isManualColumn || examObj?.isManualColumn),
-          gradedAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
+          gradedAt: nowIso,
+          updatedAt: nowIso,
         };
 
-        try {
-          await setDoc(
-            doc(db, "submissions", targetSubId),
-            subData,
-            { merge: true }
-          );
-        } catch (subFsErr) {
-          console.warn("Firestore submission save warning:", subFsErr);
-        }
+        supaSubCollectionRows.push({
+          id: `submissions_${targetSubId}`,
+          collection_name: "submissions",
+          doc_id: targetSubId,
+          data: { ...(existingSub || {}), ...subData },
+          updated_at: nowIso,
+        });
+        fsOps.push({ ref: doc(db, "submissions", targetSubId), data: subData });
 
         if (existingSubIdx >= 0) {
           updatedSubmissions[existingSubIdx] = { ...updatedSubmissions[existingSubIdx], ...subData };
@@ -3086,6 +3204,51 @@ export default function DashboardTeacher() {
           updatedSubmissions.push(subData);
         }
       }
+
+      // Execute batch writes in parallel (instead of sequential 1-by-1 awaits)
+      const batchPromises: Promise<any>[] = [];
+      const canSupaBatch = Boolean(isSupabaseConfigured && supabase && !isSupabaseQuotaExhausted());
+
+      if (canSupaBatch) {
+        if (supaFinalGradeRows.length > 0) {
+          batchPromises.push(
+            Promise.resolve(supabase!.from("final_grades").upsert(supaFinalGradeRows))
+              .catch((e) => console.warn("Supabase batch final_grades error:", e))
+          );
+        }
+        if (supaSubCollectionRows.length > 0) {
+          batchPromises.push(
+            Promise.resolve(supabase!.from("app_collections").upsert(supaSubCollectionRows))
+              .catch((e) => console.warn("Supabase batch submissions error:", e))
+          );
+        }
+      }
+
+      if (!isFirebaseQuotaExhausted() && fsOps.length > 0) {
+        const fsChunkTask = (async () => {
+          try {
+            for (let i = 0; i < fsOps.length; i += 400) {
+              const chunk = fsOps.slice(i, i + 400);
+              const batch = writeBatch(db);
+              chunk.forEach(({ ref, data }) => batch.set(ref, data, { merge: true }));
+              await batch.commit();
+            }
+          } catch (err: any) {
+            if (err?.message?.includes("Quota") || err?.code === "resource-exhausted") {
+              setFirebaseQuotaExhausted(true);
+            } else {
+              console.warn("Firestore batch rekap grade warning:", err);
+            }
+          }
+        })();
+        if (canSupaBatch) {
+          void fsChunkTask;
+        } else {
+          batchPromises.push(fsChunkTask);
+        }
+      }
+
+      await Promise.allSettled(batchPromises);
 
       setFinalGradesList(updatedFinalGrades);
       setSubmissionsList(updatedSubmissions);
