@@ -53,6 +53,7 @@ import { preloadDashboardTeacher, preloadDashboardStudent } from './lib/routePre
 
 const DashboardTeacher = lazy(() => retryImport(preloadDashboardTeacher));
 const DashboardStudent = lazy(() => retryImport(preloadDashboardStudent));
+const GoogleFormGatePage = lazy(() => retryImport(() => import('./pages/GoogleFormGatePage')));
 
 import { CuteLoadingScreen } from './components/CuteLoadingScreen';
 
@@ -79,6 +80,7 @@ export default function App() {
               <Route path="/" element={<LoginPage />} />
               <Route path="/dashboard/teacher" element={<DashboardTeacher />} />
               <Route path="/dashboard/student" element={<DashboardStudent />} />
+              <Route path="/ujian-form/:examId" element={<GoogleFormGatePage />} />
             </Routes>
           </Suspense>
         </BrowserRouter>

@@ -21,7 +21,7 @@ import {
 } from "firebase/firestore";
 import { dbGetDocs as getDocs, dbGetDoc as getDoc, dbSetDoc as setDoc, dbDeleteDoc as deleteDoc, isFirebaseQuotaExhausted, setFirebaseQuotaExhausted, isSupabaseQuotaExhausted, setSupabaseQuotaExhausted, checkAndClearQuotaOnRecovery, checkSupabaseHealth, SupabaseHealthInfo, getFinalGradesForExam, syncSubmissionsIncremental, subscribeToSubmissions } from "../lib/supabaseSync";
 import { OperationType, handleFirestoreError, getLocalCache, setLocalCache, getPersistentCache, getPersistentCacheEntry, clearTeacherCaches } from "../lib/firestoreUtils";
-import { googleSignIn } from "../lib/googleAuth";
+import { googleSignIn, ensureGoogleWorkspaceToken, GOOGLE_FORMS_BODY_SCOPE } from "../lib/googleAuth";
 import { fetchWithRetry } from "../lib/fetchWithRetry";
 import {
   Home,
@@ -141,6 +141,17 @@ import { ExamItemAnalysisModal } from "../components/teacher/ExamItemAnalysisMod
 import { LiveProctoringModal } from "../components/teacher/LiveProctoringModal";
 import { generateStudentRaporPdf, buildParentWaReportText } from "../lib/studentReportPdf";
 import { generateExamKisiKisiPdf, stripBabAndLingkupFromKisiTitle } from "../lib/examKisiKisiPdf";
+import { generateExamQuestionsPdf } from "../lib/examQuestionsPdf";
+import {
+  exportExamToGoogleForm,
+  ExportExamToGoogleFormResult,
+  resolveExamTargetClasses,
+  generateDistinctClassTokens,
+  buildDefaultGoogleFormTitle,
+  doesStudentClassMatch,
+  extractStudentDisplayName,
+  buildGoogleFormTokenValidationScript,
+} from "../lib/googleFormsExport";
 import { getFinalGrades, getExams, saveFinalGrade, subscribeToFinalGrades, dbSetDoc, dbDeleteDoc } from "../lib/supabaseSync";
 import { isSupabaseConfigured, supabase } from "../lib/supabase";
 import { isAssignmentForClass, isExamForClass, isClassMatch, normalizeClassName, isPTSItem, isPASItem, isSameNisn } from "../lib/gradeUtils";
@@ -1201,6 +1212,38 @@ export default function DashboardTeacher() {
   const [inlineExamDriveDraft, setInlineExamDriveDraft] = useState("");
   const [isSavingInlineDrive, setIsSavingInlineDrive] = useState(false);
   const [isDownloadingKisiPdfId, setIsDownloadingKisiPdfId] = useState<string | null>(null);
+  const [isDownloadingSoalPdfId, setIsDownloadingSoalPdfId] = useState<string | null>(null);
+  const [googleFormExportModal, setGoogleFormExportModal] = useState<{
+    isOpen: boolean;
+    exam: any | null;
+    isExporting: boolean;
+    targetClasses: string[];
+    classTokens: Record<string, string>;
+    includeFeedbackInQuiz: boolean;
+    customFormTitle: string;
+    schoolName: string;
+    semester: string;
+    academicYear: string;
+    error: string;
+    result: ExportExamToGoogleFormResult | null;
+  }>({
+    isOpen: false,
+    exam: null,
+    isExporting: false,
+    targetClasses: [],
+    classTokens: {},
+    includeFeedbackInQuiz: true,
+    customFormTitle: "",
+    schoolName: "SMA Negeri 1 Cililin",
+    semester: "Ganjil",
+    academicYear: "2026/2027",
+    error: "",
+    result: null,
+  });
+  const [isRefreshingGfStudents, setIsRefreshingGfStudents] = useState(false);
+  const [gfCopiedKey, setGfCopiedKey] = useState<string | null>(null);
+  const [gfExpandedClass, setGfExpandedClass] = useState<string | null>(null);
+  const [gfShowAppsScript, setGfShowAppsScript] = useState(false);
   const [kisiKisiList, setKisiKisiList] = useState<any[]>([]);
   const [activeKisiTab, setActiveKisiTab] = useState<"daftar" | "tambah">("daftar");
   const [kisiFilterKelas, setKisiFilterKelas] = useState("");
@@ -3778,6 +3821,331 @@ export default function DashboardTeacher() {
       showAlert("Gagal Unduh PDF", `Tidak dapat membuat file PDF Kisi-Kisi: ${err?.message || err}`, "danger");
     } finally {
       setIsDownloadingKisiPdfId(null);
+    }
+  };
+
+  const resolveExamExplanationsIfNeeded = async (examObj: any) => {
+    const questions = Array.isArray(examObj?.questions) ? examObj.questions : [];
+    if (questions.length === 0) return examObj;
+
+    const missingIndices = questions
+      .map((q: any, idx: number) => (!String(q?.explanation || q?.pembahasan || "").trim() ? idx : -1))
+      .filter((idx: number) => idx >= 0);
+
+    if (missingIndices.length === 0) return examObj;
+
+    try {
+      const response = await fetchWithRetry("/api/generate-exam-explanations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          subject: examObj.subject || "Informatika",
+          title: examObj.title || "Ujian Kompetensi",
+          questions: missingIndices.map((idx: number) => questions[idx]),
+        }),
+      });
+
+      if (!response.ok) return examObj;
+      const data = await response.json();
+      const generatedList = Array.isArray(data?.explanations) ? data.explanations : [];
+      if (generatedList.length === 0) return examObj;
+
+      const updatedQuestions = [...questions];
+      generatedList.forEach((item: any, pos: number) => {
+        const targetQuestionIdx =
+          typeof item?.index === "number" && missingIndices[item.index] !== undefined
+            ? missingIndices[item.index]
+            : missingIndices[pos];
+        const expText = String(item?.explanation || "").trim();
+        if (targetQuestionIdx !== undefined && expText && updatedQuestions[targetQuestionIdx]) {
+          updatedQuestions[targetQuestionIdx] = {
+            ...updatedQuestions[targetQuestionIdx],
+            explanation: expText,
+          };
+        }
+      });
+
+      const enrichedExam = { ...examObj, questions: updatedQuestions };
+
+      if (examObj.id) {
+        setExamsList((prev) => {
+          const next = prev.map((e) => (e.id === examObj.id ? { ...e, questions: updatedQuestions } : e));
+          setLocalCache("firas_cache_exams_v2", next);
+          return next;
+        });
+        void setDoc(
+          doc(db, "exams", examObj.id),
+          { questions: updatedQuestions, updatedAt: new Date().toISOString() },
+          { merge: true }
+        ).catch(() => {});
+      }
+
+      return enrichedExam;
+    } catch (err) {
+      console.warn("Penjelasan otomatis fallback lokal:", err);
+      return examObj;
+    }
+  };
+
+  const handleDownloadExamQuestionsPdf = async (examObj: any) => {
+    if (!examObj) return;
+    const keyId = examObj.id || "draft";
+    setIsDownloadingSoalPdfId(keyId);
+    try {
+      const enrichedExam = await resolveExamExplanationsIfNeeded(examObj);
+      await generateExamQuestionsPdf({
+        exam: enrichedExam,
+        userSettings,
+      });
+    } catch (err: any) {
+      console.error("Gagal mengunduh PDF Soal & Pembahasan:", err);
+      showAlert("Gagal Unduh PDF", `Tidak dapat membuat file PDF Soal & Pembahasan: ${err?.message || err}`, "danger");
+    } finally {
+      setIsDownloadingSoalPdfId(null);
+    }
+  };
+
+  const copyTextWithGfFeedback = (text: string, key: string) => {
+    if (!text) return;
+    navigator.clipboard.writeText(text);
+    setGfCopiedKey(key);
+    setTimeout(() => {
+      setGfCopiedKey((prev) => (prev === key ? null : prev));
+    }, 2000);
+  };
+
+  const refreshStudentsAndClassesForGoogleForm = async (forceFetch = false) => {
+    let latestClasses = classesList;
+    let latestStudents = studentsList;
+
+    if (!forceFetch && latestStudents.length > 0 && latestClasses.length > 0) {
+      return { latestClasses, latestStudents };
+    }
+
+    setIsRefreshingGfStudents(true);
+    try {
+      if (forceFetch || latestClasses.length === 0) {
+        try {
+          const clsSnap = await getDocs(collection(db, "classes"));
+          const rawCls = clsSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+          if (rawCls.length > 0) {
+            rawCls.sort((a: any, b: any) => (a.createdAt || "").localeCompare(b.createdAt || ""));
+            latestClasses = rawCls;
+            setClassesList(rawCls);
+            setLocalCache("firas_cache_classes", rawCls);
+          }
+        } catch (err) {
+          console.warn("Gagal sinkronkan daftar kelas:", err);
+        }
+      }
+
+      if (forceFetch || latestStudents.length === 0) {
+        try {
+          const stuSnap = await getDocs(collection(db, "studentsByNisn"));
+          const rawStuds = stuSnap.docs
+            .map((d) => ({ id: d.id, ...d.data() }))
+            .filter((s: any) => s && extractStudentDisplayName(s) && s.kelas);
+          if (rawStuds.length > 0) {
+            rawStuds.sort((a: any, b: any) => {
+              const classComp = String(a.kelas || "").localeCompare(String(b.kelas || ""), "id", { numeric: true, sensitivity: "base" });
+              if (classComp !== 0) return classComp;
+              return extractStudentDisplayName(a).localeCompare(extractStudentDisplayName(b), "id", { sensitivity: "base" });
+            });
+            latestStudents = rawStuds;
+            setStudentsList(rawStuds);
+            setLocalCache("firas_cache_students", rawStuds);
+          }
+        } catch (err) {
+          console.warn("Gagal sinkronkan daftar siswa:", err);
+        }
+      }
+    } finally {
+      setIsRefreshingGfStudents(false);
+    }
+
+    return { latestClasses, latestStudents };
+  };
+
+  const handleOpenGoogleFormExportModal = (examObj: any) => {
+    if (!examObj) return;
+    const availableClassNames = Array.from(
+      new Set([
+        ...classesList.map((c: any) => String(c?.name || c?.id || "").trim()),
+        ...studentsList.map((s: any) => String(s?.kelas || "").trim()),
+      ].filter(Boolean))
+    );
+    const resolvedClasses = resolveExamTargetClasses(examObj, availableClassNames);
+    const existingClassTokens =
+      examObj.googleFormClassTokens && typeof examObj.googleFormClassTokens === "object"
+        ? examObj.googleFormClassTokens
+        : {};
+    const generated = generateDistinctClassTokens(resolvedClasses, examObj.token);
+    const mergedTokens: Record<string, string> = {};
+    resolvedClasses.forEach((cls) => {
+      mergedTokens[cls] = String(existingClassTokens[cls] || generated[cls] || "").trim().toUpperCase();
+    });
+
+    const resolvedSchool = String((userSettings as any)?.schoolName || "SMA Negeri 1 Cililin").trim();
+    const resolvedSemester = String(userSettings?.semester || "Ganjil").trim();
+    const resolvedAcademicYear = String(userSettings?.academicYear || "2026/2027").trim();
+    const defaultFormTitle = buildDefaultGoogleFormTitle(examObj, {
+      subjectName: examObj.subject || userSettings?.subjectName || "Informatika",
+      schoolName: resolvedSchool,
+      semester: resolvedSemester,
+      academicYear: resolvedAcademicYear,
+    });
+
+    setGfExpandedClass(resolvedClasses[0] || null);
+    setGfShowAppsScript(false);
+    setGoogleFormExportModal({
+      isOpen: true,
+      exam: examObj,
+      isExporting: false,
+      targetClasses: resolvedClasses,
+      classTokens: mergedTokens,
+      includeFeedbackInQuiz: true,
+      customFormTitle: defaultFormTitle,
+      schoolName: resolvedSchool,
+      semester: resolvedSemester,
+      academicYear: resolvedAcademicYear,
+      error: "",
+      result: null,
+    });
+
+    if (studentsList.length === 0 || classesList.length === 0) {
+      void refreshStudentsAndClassesForGoogleForm(false).then(({ latestClasses, latestStudents }) => {
+        const refreshedClassNames = Array.from(
+          new Set([
+            ...latestClasses.map((c: any) => String(c?.name || c?.id || "").trim()),
+            ...latestStudents.map((s: any) => String(s?.kelas || "").trim()),
+          ].filter(Boolean))
+        );
+        const refreshedTargets = resolveExamTargetClasses(examObj, refreshedClassNames);
+        if (refreshedTargets.length > 0) {
+          const freshGen = generateDistinctClassTokens(refreshedTargets, examObj.token);
+          setGoogleFormExportModal((prev) => {
+            if (!prev.isOpen || prev.exam?.id !== examObj.id) return prev;
+            const nextTokens: Record<string, string> = { ...prev.classTokens };
+            refreshedTargets.forEach((cls) => {
+              if (!nextTokens[cls]) {
+                nextTokens[cls] = String(existingClassTokens[cls] || freshGen[cls] || "").trim().toUpperCase();
+              }
+            });
+            return {
+              ...prev,
+              targetClasses: refreshedTargets,
+              classTokens: nextTokens,
+            };
+          });
+        }
+      });
+    }
+  };
+
+  const handleConfirmExportToGoogleForm = async () => {
+    const targetExam = googleFormExportModal.exam;
+    if (!targetExam) return;
+
+    const { latestClasses, latestStudents } = await refreshStudentsAndClassesForGoogleForm(false);
+    const activeClassesList = latestClasses.length > 0 ? latestClasses : classesList;
+    const activeStudentsList = latestStudents.length > 0 ? latestStudents : studentsList;
+
+    const targetClasses = googleFormExportModal.targetClasses;
+    const missingTokenClass = targetClasses.find((cls) => !String(googleFormExportModal.classTokens[cls] || "").trim());
+    if (missingTokenClass) {
+      setGoogleFormExportModal((prev) => ({
+        ...prev,
+        error: `Mohon isi token masuk untuk Kelas ${missingTokenClass}.`,
+      }));
+      return;
+    }
+
+    setGoogleFormExportModal((prev) => ({ ...prev, isExporting: true, error: "" }));
+    try {
+      const { accessToken } = await ensureGoogleWorkspaceToken(GOOGLE_FORMS_BODY_SCOPE);
+      const enrichedExam = await resolveExamExplanationsIfNeeded(targetExam);
+      const availableClassNames = Array.from(
+        new Set([
+          ...activeClassesList.map((c: any) => String(c?.name || c?.id || "").trim()),
+          ...activeStudentsList.map((s: any) => String(s?.kelas || "").trim()),
+        ].filter(Boolean))
+      );
+
+      const studentsByClass: Record<string, string[]> = {};
+      targetClasses.forEach((cls) => {
+        const names = activeStudentsList
+          .filter((stu) => stu && doesStudentClassMatch(String(stu.kelas || ""), cls))
+          .map((stu) => extractStudentDisplayName(stu))
+          .filter(Boolean)
+          .sort((a, b) => a.localeCompare(b, "id"));
+        studentsByClass[cls] = Array.from(new Set(names));
+      });
+
+      const exportResult = await exportExamToGoogleForm({
+        exam: enrichedExam,
+        accessToken,
+        availableClasses: availableClassNames,
+        targetClasses,
+        classTokens: googleFormExportModal.classTokens,
+        studentsByClass,
+        includeFeedbackInQuiz: googleFormExportModal.includeFeedbackInQuiz,
+        customFormTitle: googleFormExportModal.customFormTitle,
+        schoolName: googleFormExportModal.schoolName,
+        semester: googleFormExportModal.semester,
+        academicYear: googleFormExportModal.academicYear,
+        teacherName: userSettings?.teacherName,
+      });
+
+      const gateUrl = targetExam.id
+        ? `${window.location.origin}/ujian-form/${encodeURIComponent(targetExam.id)}`
+        : "";
+      const finalResult: ExportExamToGoogleFormResult = {
+        ...exportResult,
+        gateUrl,
+      };
+
+      if (targetExam.id) {
+        const updatedPatch = {
+          googleFormUrl: exportResult.responderUri,
+          googleFormEditUrl: exportResult.editUrl,
+          googleFormGateUrl: gateUrl,
+          googleFormClassTokens: exportResult.classTokens,
+          googleFormMeta: {
+            customFormTitle: googleFormExportModal.customFormTitle,
+            schoolName: googleFormExportModal.schoolName,
+            semester: googleFormExportModal.semester,
+            academicYear: googleFormExportModal.academicYear,
+          },
+          updatedAt: new Date().toISOString(),
+        };
+        setExamsList((prev) => {
+          const next = prev.map((e) => (e.id === targetExam.id ? { ...e, ...updatedPatch } : e));
+          setLocalCache("firas_cache_exams_v2", next);
+          return next;
+        });
+        void setDoc(doc(db, "exams", targetExam.id), updatedPatch, { merge: true }).catch(() => {});
+      }
+
+      setGfExpandedClass(targetClasses[0] || null);
+      setGoogleFormExportModal((prev) => ({
+        ...prev,
+        isExporting: false,
+        exam: {
+          ...enrichedExam,
+          googleFormUrl: exportResult.responderUri,
+          googleFormEditUrl: exportResult.editUrl,
+          googleFormGateUrl: gateUrl,
+          googleFormClassTokens: exportResult.classTokens,
+        },
+        result: finalResult,
+      }));
+    } catch (err: any) {
+      console.warn("Gagal ekspor ke Google Form:", err);
+      setGoogleFormExportModal((prev) => ({
+        ...prev,
+        isExporting: false,
+        error: err?.message || "Gagal mengekspor soal ke Google Form.",
+      }));
     }
   };
 
@@ -8975,22 +9343,32 @@ export default function DashboardTeacher() {
                                     {/* 6. Kode Akses */}
                                     <td className="py-2.5 px-3 border border-slate-200 text-center font-mono text-slate-600">
                                       <div className="flex items-center justify-center gap-1.5">
-                                        <span>{student.accessCode}</span>
-                                        <button
-                                          onClick={(e) => { e.stopPropagation(); 
-                                            navigator.clipboard.writeText(student.accessCode);
-                                            setCopiedAccessCode(student.accessCode);
-                                            setTimeout(() => setCopiedAccessCode(null), 2000);
-                                          }}
-                                          className="p-1 text-slate-400 hover:text-[#85cc00] hover:bg-slate-100 rounded transition-all cursor-pointer"
-                                          title="Salin Kode Akses"
-                                        >
-                                          {copiedAccessCode === student.accessCode ? (
-                                            <Check className="w-3.5 h-3.5 text-emerald-500 animate-bounce" />
-                                          ) : (
-                                            <Copy className="w-3.5 h-3.5" />
-                                          )}
-                                        </button>
+                                        <span>{student.accessCode || "-"}</span>
+                                        {student.accessCode && (
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              navigator.clipboard.writeText(student.accessCode);
+                                              setCopiedAccessCode(student.accessCode);
+                                              setTimeout(() => setCopiedAccessCode(null), 2000);
+                                            }}
+                                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-sans font-bold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-[#85cc00]/20 border border-slate-200 rounded-md transition-all cursor-pointer"
+                                            title="Salin Token / Kode Akses Siswa"
+                                          >
+                                            {copiedAccessCode === student.accessCode ? (
+                                              <>
+                                                <Check className="w-3 h-3 text-emerald-600" />
+                                                <span className="text-emerald-700">Tersalin</span>
+                                              </>
+                                            ) : (
+                                              <>
+                                                <Copy className="w-3 h-3" />
+                                                <span>Salin</span>
+                                              </>
+                                            )}
+                                          </button>
+                                        )}
                                       </div>
                                     </td>
 
@@ -13168,7 +13546,7 @@ export default function DashboardTeacher() {
                                     </p>
                                   </div>
                                 </div>
-                                <div className="flex items-center gap-2 shrink-0">
+                                <div className="flex flex-wrap items-center gap-2 shrink-0">
                                   <button
                                     type="button"
                                     onClick={() => handleDownloadExamKisiKisiPdf(lastCreatedExamForKisi)}
@@ -13179,8 +13557,29 @@ export default function DashboardTeacher() {
                                     <span>
                                       {isDownloadingKisiPdfId === lastCreatedExamForKisi.id
                                         ? "Membuat PDF..."
-                                        : "Unduh PDF Kisi-Kisi (Kop Surat)"}
+                                        : "PDF Kisi-Kisi"}
                                     </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDownloadExamQuestionsPdf(lastCreatedExamForKisi)}
+                                    disabled={isDownloadingSoalPdfId === lastCreatedExamForKisi.id}
+                                    className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black flex items-center gap-2 shadow-sm cursor-pointer disabled:opacity-50"
+                                  >
+                                    <FileText className="w-4 h-4" />
+                                    <span>
+                                      {isDownloadingSoalPdfId === lastCreatedExamForKisi.id
+                                        ? "Menyusun PDF..."
+                                        : "PDF Soal & Pembahasan"}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenGoogleFormExportModal(lastCreatedExamForKisi)}
+                                    className="px-4 py-2.5 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-xs font-black flex items-center gap-2 shadow-sm cursor-pointer"
+                                  >
+                                    <ClipboardList className="w-4 h-4" />
+                                    <span>Ekspor Google Form</span>
                                   </button>
                                   <button
                                     type="button"
@@ -13360,6 +13759,17 @@ export default function DashboardTeacher() {
                                                 Drive Kisi-Kisi
                                               </a>
                                             )}
+                                            {exam.googleFormUrl && (
+                                              <a
+                                                href={exam.googleFormUrl}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-violet-50 text-violet-700 border border-violet-200 hover:bg-violet-100"
+                                              >
+                                                <ClipboardList className="w-2.5 h-2.5" />
+                                                Google Form
+                                              </a>
+                                            )}
                                           </div>
                                         </td>
                                         <td className="p-4 text-center font-bold text-slate-900 text-sm">
@@ -13383,7 +13793,8 @@ export default function DashboardTeacher() {
                                         <td className="p-4 text-center font-mono font-bold text-sm text-slate-900">
                                           {exam.kkm}
                                         </td>
-                                        <td className="p-4 text-right flex justify-end gap-1.5 items-center">
+                                        <td className="p-4 text-right">
+                                          <div className="flex flex-wrap justify-end gap-1.5 items-center min-w-[250px]">
                                           <button
                                             onClick={() => {
                                               setProctoringExamModal({ isOpen: true, exam });
@@ -13422,6 +13833,37 @@ export default function DashboardTeacher() {
                                           >
                                             <BookMarked className="w-3.5 h-3.5" />
                                             <span className="hidden xl:inline">Kisi-Kisi PDF</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              handleDownloadExamQuestionsPdf(exam);
+                                            }}
+                                            disabled={isDownloadingSoalPdfId === exam.id}
+                                            className="px-2.5 py-2 bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 rounded-xl transition-all cursor-pointer shadow-xs active:scale-95 flex items-center gap-1.5 text-[11px] font-black uppercase tracking-wider disabled:opacity-50"
+                                            title="Ekspor PDF Soal Lengkap dengan Kop Surat, Jawaban Benar & Penjelasan"
+                                          >
+                                            {isDownloadingSoalPdfId === exam.id ? (
+                                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                            ) : (
+                                              <Download className="w-3.5 h-3.5" />
+                                            )}
+                                            <span className="hidden xl:inline">
+                                              {isDownloadingSoalPdfId === exam.id ? "Menyusun..." : "PDF Soal"}
+                                            </span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              handleOpenGoogleFormExportModal(exam);
+                                            }}
+                                            className="px-2.5 py-2 bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200 rounded-xl transition-all cursor-pointer shadow-xs active:scale-95 flex items-center gap-1.5 text-[11px] font-black uppercase tracking-wider"
+                                            title="Ekspor Soal ke Google Form (Dengan Isian Nama & Kelas di Awal)"
+                                          >
+                                            <ClipboardList className="w-3.5 h-3.5" />
+                                            <span className="hidden xl:inline">G-Form</span>
                                           </button>
                                           <button
                                             onClick={(e) => {
@@ -13482,6 +13924,7 @@ export default function DashboardTeacher() {
                                           >
                                             <Trash2 className="w-4 h-4" />
                                           </button>
+                                          </div>
                                         </td>
                                       </tr>
                                     ))}
@@ -14338,6 +14781,23 @@ export default function DashboardTeacher() {
                                           />
                                         </div>
                                       )}
+
+                                      <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                                        <label className="block text-[10px] font-black uppercase tracking-wider text-sky-700 ml-0.5">
+                                          Penjelasan / Pembahasan Jawaban (Ditampilkan di Ekspor PDF Soal & Feedback Google Form)
+                                        </label>
+                                        <textarea
+                                          rows={2}
+                                          value={q.explanation || q.pembahasan || ""}
+                                          onChange={(e) => {
+                                            const updated = [...examQuestions];
+                                            updated[idx] = { ...updated[idx], explanation: e.target.value };
+                                            setExamQuestions(updated);
+                                          }}
+                                          placeholder="Tuliskan pembahasan mengapa jawaban benar tersebut tepat (otomatis terisi saat generasi AI)..."
+                                          className="w-full rounded-xl border border-sky-200/80 bg-sky-50/30 focus:bg-white focus:border-sky-500 px-3.5 py-2 text-xs font-medium text-slate-800 outline-none transition-all"
+                                        />
+                                      </div>
                                     </div>
                                     );
                                   })}
@@ -16022,6 +16482,741 @@ export default function DashboardTeacher() {
         customToken={shareCbtExamModal.customToken}
         customClasses={shareCbtExamModal.customClasses}
       />
+
+      {/* Export Exam to Google Form Confirmation & Result Modal */}
+      {googleFormExportModal.isOpen && googleFormExportModal.exam && (
+        <div className="fixed inset-0 z-[125] flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-sm">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl w-full max-w-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+            <div className="px-6 py-5 bg-gradient-to-r from-violet-700 via-purple-700 to-indigo-700 text-white flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-white/15 flex items-center justify-center">
+                  <ClipboardList className="w-5 h-5 text-white" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-base">Ekspor Ujian ke Google Form</h3>
+                  <p className="text-xs text-violet-100">
+                    Alur: Pilih Kelas &rarr; Pilih Nama Siswa (SiPinter) &rarr; Token Masuk per Kelas &rarr; Soal
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={googleFormExportModal.isExporting}
+                onClick={() => setGoogleFormExportModal((prev) => ({ ...prev, isOpen: false }))}
+                className="p-2 rounded-xl hover:bg-white/15 text-violet-100 hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5 max-h-[78vh] overflow-y-auto">
+              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-1.5">
+                <div className="text-[10px] font-black uppercase tracking-widest text-violet-700">
+                  Ujian yang Akan Diekspor
+                </div>
+                <div className="font-bold text-slate-900 text-sm">{googleFormExportModal.exam.title}</div>
+                <div className="text-xs text-slate-600 font-medium">
+                  {googleFormExportModal.exam.subject || "Informatika"} •{" "}
+                  {googleFormExportModal.exam.questions?.length || 0} Soal •{" "}
+                  {googleFormExportModal.targetClasses.length} Kelas Sasaran
+                </div>
+              </div>
+
+              {googleFormExportModal.error && (
+                <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-start gap-2.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+                  <span>{googleFormExportModal.error}</span>
+                </div>
+              )}
+
+              {!googleFormExportModal.result ? (
+                <>
+                  <div className="space-y-4">
+                    <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
+                      <div className="text-[11px] font-black uppercase tracking-wider text-slate-700">
+                        Judul &amp; Identitas di Kepala Google Form
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <div>
+                          <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                            Sekolah
+                          </label>
+                          <input
+                            type="text"
+                            value={googleFormExportModal.schoolName}
+                            onChange={(e) => {
+                              const nextSchool = e.target.value;
+                              setGoogleFormExportModal((prev) => ({
+                                ...prev,
+                                schoolName: nextSchool,
+                                customFormTitle: buildDefaultGoogleFormTitle(prev.exam, {
+                                  subjectName: prev.exam?.subject || userSettings?.subjectName || "Informatika",
+                                  schoolName: nextSchool,
+                                  semester: prev.semester,
+                                  academicYear: prev.academicYear,
+                                }),
+                              }));
+                            }}
+                            className="w-full px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-800 outline-none focus:border-violet-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                            Semester
+                          </label>
+                          <select
+                            value={googleFormExportModal.semester}
+                            onChange={(e) => {
+                              const nextSem = e.target.value;
+                              setGoogleFormExportModal((prev) => ({
+                                ...prev,
+                                semester: nextSem,
+                                customFormTitle: buildDefaultGoogleFormTitle(prev.exam, {
+                                  subjectName: prev.exam?.subject || userSettings?.subjectName || "Informatika",
+                                  schoolName: prev.schoolName,
+                                  semester: nextSem,
+                                  academicYear: prev.academicYear,
+                                }),
+                              }));
+                            }}
+                            className="w-full px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-800 outline-none focus:border-violet-500 cursor-pointer"
+                          >
+                            <option value="Ganjil">Ganjil</option>
+                            <option value="Genap">Genap</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                            Tahun Pelajaran
+                          </label>
+                          <input
+                            type="text"
+                            value={googleFormExportModal.academicYear}
+                            onChange={(e) => {
+                              const nextYear = e.target.value;
+                              setGoogleFormExportModal((prev) => ({
+                                ...prev,
+                                academicYear: nextYear,
+                                customFormTitle: buildDefaultGoogleFormTitle(prev.exam, {
+                                  subjectName: prev.exam?.subject || userSettings?.subjectName || "Informatika",
+                                  schoolName: prev.schoolName,
+                                  semester: prev.semester,
+                                  academicYear: nextYear,
+                                }),
+                              }));
+                            }}
+                            placeholder="2026/2027"
+                            className="w-full px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-800 outline-none focus:border-violet-500"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                          Judul Utama Google Form (Otomatis Memuat Mapel, Sekolah, Semester &amp; Tahun Pelajaran)
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={googleFormExportModal.customFormTitle}
+                          onChange={(e) =>
+                            setGoogleFormExportModal((prev) => ({ ...prev, customFormTitle: e.target.value }))
+                          }
+                          className="w-full px-3 py-2 rounded-xl border border-violet-200 bg-white text-xs font-bold text-slate-900 outline-none focus:border-violet-600"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="p-4 rounded-2xl bg-violet-50/70 border border-violet-200 space-y-2">
+                      <div className="text-xs font-bold text-violet-950">
+                        Alur Pengisian di Google Form (Otomatis Cabang per Kelas):
+                      </div>
+                      <ol className="text-xs text-violet-900 space-y-1 list-decimal pl-4">
+                        <li>
+                          <strong>Halaman Awal:</strong> Siswa memilih <strong>Kelas</strong> terlebih dahulu.
+                        </li>
+                        <li>
+                          <strong>Bagian Kelas Terpilih:</strong> Siswa langsung memilih <strong>Nama Lengkap</strong> dari daftar siswa yang sudah terdaftar di aplikasi SiPinter pada kelas tersebut.
+                        </li>
+                        <li>
+                          <strong>Verifikasi Token:</strong> Siswa memasukkan <strong>Token Masuk khusus kelas</strong> tersebut (setiap kelas berbeda) sebelum masuk ke halaman Soal Ujian.
+                        </li>
+                      </ol>
+                    </div>
+
+                    {googleFormExportModal.targetClasses.length > 0 && (
+                      <div className="space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label className="text-xs font-bold text-slate-800">
+                            Token Masuk Unik per Kelas &amp; Dropdown Siswa SiPinter ({googleFormExportModal.targetClasses.length} Kelas):
+                          </label>
+                          <div className="flex items-center gap-3">
+                            <button
+                              type="button"
+                              disabled={isRefreshingGfStudents}
+                              onClick={() => void refreshStudentsAndClassesForGoogleForm(true)}
+                              className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-600 hover:text-slate-900 cursor-pointer disabled:opacity-50"
+                            >
+                              <RefreshCw className={`w-3 h-3 ${isRefreshingGfStudents ? "animate-spin" : ""}`} />
+                              <span>{isRefreshingGfStudents ? "Memuat..." : "Muat Ulang Siswa"}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const regenerated = generateDistinctClassTokens(
+                                  googleFormExportModal.targetClasses,
+                                  googleFormExportModal.exam?.token
+                                );
+                                setGoogleFormExportModal((prev) => ({
+                                  ...prev,
+                                  classTokens: regenerated,
+                                }));
+                              }}
+                              className="inline-flex items-center gap-1 text-[11px] font-bold text-violet-700 hover:text-violet-900 cursor-pointer"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>Acak Ulang Semua Token</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="border border-slate-200 rounded-2xl overflow-hidden divide-y divide-slate-100 max-h-72 overflow-y-auto">
+                          {googleFormExportModal.targetClasses.map((cls) => {
+                            const classStudents = studentsList
+                              .filter((stu) => stu && doesStudentClassMatch(String(stu.kelas || ""), cls))
+                              .sort((a, b) => extractStudentDisplayName(a).localeCompare(extractStudentDisplayName(b), "id"));
+                            const registeredCount = classStudents.length;
+                            const currentToken = googleFormExportModal.classTokens[cls] || "";
+                            const isExpanded = gfExpandedClass === cls;
+
+                            return (
+                              <div key={`gf-cls-token-${cls}`} className="bg-white">
+                                <div className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <div className="text-xs font-bold text-slate-900">Kelas {cls}</div>
+                                    <div className="flex flex-wrap items-center gap-2 mt-0.5">
+                                      <span
+                                        className={`text-[11px] font-medium ${
+                                          registeredCount > 0 ? "text-emerald-700" : "text-amber-700"
+                                        }`}
+                                      >
+                                        {registeredCount > 0
+                                          ? `✓ ${registeredCount} siswa terdaftar (Dropdown Nama aktif)`
+                                          : "Belum ada siswa terdaftar di kelas ini"}
+                                      </span>
+                                      {registeredCount > 0 && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setGfExpandedClass(isExpanded ? null : cls)}
+                                          className="text-[11px] font-bold text-violet-700 hover:underline cursor-pointer"
+                                        >
+                                          {isExpanded ? "Tutup Daftar Siswa" : "Lihat & Salin Token Siswa"}
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                      Token:
+                                    </span>
+                                    <input
+                                      type="text"
+                                      value={currentToken}
+                                      onChange={(e) => {
+                                        const val = e.target.value.toUpperCase();
+                                        setGoogleFormExportModal((prev) => ({
+                                          ...prev,
+                                          classTokens: {
+                                            ...prev.classTokens,
+                                            [cls]: val,
+                                          },
+                                        }));
+                                      }}
+                                      maxLength={14}
+                                      placeholder="TOKEN"
+                                      className="w-28 px-2.5 py-1.5 rounded-xl border border-violet-200 bg-violet-50/40 focus:bg-white focus:border-violet-600 text-xs font-mono font-black tracking-wider text-slate-900 uppercase outline-none"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => copyTextWithGfFeedback(currentToken, `pre-cls-${cls}`)}
+                                      className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-bold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                                      title={`Salin token Kelas ${cls}`}
+                                    >
+                                      {gfCopiedKey === `pre-cls-${cls}` ? (
+                                        <>
+                                          <Check className="w-3 h-3 text-emerald-600" />
+                                          <span className="text-emerald-700">Tersalin</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="w-3 h-3" />
+                                          <span>Salin</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {isExpanded && registeredCount > 0 && (
+                                  <div className="px-3.5 pb-3 pt-1 bg-slate-50/80 border-t border-slate-100">
+                                    <div className="max-h-40 overflow-y-auto divide-y divide-slate-100 rounded-xl border border-slate-200 bg-white">
+                                      {classStudents.map((stu, sIdx) => {
+                                        const stuName = extractStudentDisplayName(stu);
+                                        const stuKey = `pre-stu-${cls}-${stu.nisn || stu.id || sIdx}`;
+                                        const copyPayload = `Nama: ${stuName}\nKelas: ${cls}\nToken Masuk Ujian: ${currentToken}`;
+                                        return (
+                                          <div
+                                            key={stuKey}
+                                            className="px-3 py-1.5 flex items-center justify-between gap-2 text-xs"
+                                          >
+                                            <div className="min-w-0 truncate font-medium text-slate-800">
+                                              <span className="text-slate-400 mr-1.5">{sIdx + 1}.</span>
+                                              {stuName}
+                                            </div>
+                                            <div className="flex items-center gap-1.5 shrink-0">
+                                              <span className="font-mono text-[11px] font-bold text-violet-700 bg-violet-50 px-2 py-0.5 rounded">
+                                                {currentToken}
+                                              </span>
+                                              <button
+                                                type="button"
+                                                onClick={() => copyTextWithGfFeedback(copyPayload, stuKey)}
+                                                className="px-2 py-1 rounded-lg border border-slate-200 hover:bg-slate-100 text-[10px] font-bold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                                                title={`Salin token untuk ${stuName}`}
+                                              >
+                                                {gfCopiedKey === stuKey ? (
+                                                  <>
+                                                    <Check className="w-3 h-3 text-emerald-600" />
+                                                    <span className="text-emerald-700">Tersalin</span>
+                                                  </>
+                                                ) : (
+                                                  <>
+                                                    <Copy className="w-3 h-3" />
+                                                    <span>Salin</span>
+                                                  </>
+                                                )}
+                                              </button>
+                                            </div>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50/60 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={googleFormExportModal.includeFeedbackInQuiz}
+                        onChange={(e) =>
+                          setGoogleFormExportModal((prev) => ({
+                            ...prev,
+                            includeFeedbackInQuiz: e.target.checked,
+                          }))
+                        }
+                        className="mt-0.5 w-4 h-4 rounded border-slate-300 text-violet-600 focus:ring-violet-500 cursor-pointer"
+                      />
+                      <span className="text-xs text-slate-700 leading-relaxed">
+                        <strong>Sertakan Penjelasan Jawaban di Google Form Quiz</strong> — pembahasan jawaban otomatis disisipkan pada umpan balik kuis Google Form.
+                      </span>
+                    </label>
+
+                    {googleFormExportModal.exam.googleFormUrl && (
+                      <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="text-xs text-emerald-900">
+                          Ujian ini sudah pernah diekspor sebelumnya.
+                        </div>
+                        <a
+                          href={googleFormExportModal.exam.googleFormUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 hover:underline shrink-0"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Buka Form Lama</span>
+                        </a>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+                    <button
+                      type="button"
+                      disabled={googleFormExportModal.isExporting}
+                      onClick={() => setGoogleFormExportModal((prev) => ({ ...prev, isOpen: false }))}
+                      className="px-4 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer disabled:opacity-50"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      disabled={googleFormExportModal.isExporting}
+                      onClick={handleConfirmExportToGoogleForm}
+                      className="px-5 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-black flex items-center gap-2 shadow-sm cursor-pointer disabled:opacity-50"
+                    >
+                      {googleFormExportModal.isExporting ? (
+                        <>
+                          <RefreshCw className="w-4 h-4 animate-spin" />
+                          <span>Membuat Google Form...</span>
+                        </>
+                      ) : (
+                        <>
+                          <ClipboardList className="w-4 h-4" />
+                          <span>Buat Google Form Sekarang</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="space-y-4">
+                  <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-start gap-3">
+                    <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+                    <div className="text-xs text-emerald-950 space-y-1">
+                      <div className="font-bold text-sm">Google Form Berhasil Dibuat!</div>
+                      <p>
+                        Alur <strong>Pilih Kelas &rarr; Dropdown Nama Siswa SiPinter &rarr; Token Masuk per Kelas</strong> beserta{" "}
+                        <strong>{googleFormExportModal.result.totalQuestions} soal</strong> sudah aktif.
+                      </p>
+                    </div>
+                  </div>
+
+                  {googleFormExportModal.result.gateUrl && (
+                    <div className="p-3.5 rounded-2xl bg-violet-50 border border-violet-200 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="block text-[11px] font-black uppercase tracking-wider text-violet-900">
+                          Link Gerbang Token SiPinter (Wajib Input Token Valid Sebelum Masuk Soal)
+                        </label>
+                        <span className="px-2 py-0.5 rounded-md bg-violet-700 text-white text-[10px] font-bold">
+                          Disarankan
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          readOnly
+                          value={googleFormExportModal.result.gateUrl}
+                          className="flex-1 px-3 py-2 rounded-xl border border-violet-200 bg-white text-xs font-mono text-slate-800"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            copyTextWithGfFeedback(
+                              googleFormExportModal.result?.gateUrl || "",
+                              "res-gate-url"
+                            )
+                          }
+                          className="px-3.5 py-2 rounded-xl bg-violet-700 hover:bg-violet-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+                        >
+                          {gfCopiedKey === "res-gate-url" ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Tersalin</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>Salin Link</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-violet-900 leading-relaxed">
+                        Bagikan tautan ini ke siswa: siswa wajib memilih Kelas, memilih Nama dari database SiPinter, dan menginput Token yang benar sebelum tautan soal Google Form dibuka.
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5">
+                    <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      Link Langsung Google Form
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        readOnly
+                        value={googleFormExportModal.result.responderUri}
+                        className="flex-1 px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-mono text-slate-800"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          copyTextWithGfFeedback(
+                            googleFormExportModal.result?.responderUri || "",
+                            "res-direct-url"
+                          )
+                        }
+                        className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+                      >
+                        {gfCopiedKey === "res-direct-url" ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-[#85cc00]" />
+                            <span>Tersalin</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Salin Link</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {Object.keys(googleFormExportModal.result.classTokens || {}).length > 0 && (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          Daftar Token Kelas &amp; Salin Token per Siswa
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const res = googleFormExportModal.result;
+                            if (!res) return;
+                            const shareLink = res.gateUrl || res.responderUri;
+                            const tokenLines = Object.entries(res.classTokens)
+                              .map(([cls, tok]) => `- Kelas ${cls}: *${tok}*`)
+                              .join("\n");
+                            const shareText = `*UJIAN GOOGLE FORM: ${res.title}*\n\nLink Ujian:\n${shareLink}\n\n*Token Masuk per Kelas:*\n${tokenLines}\n\nSilakan pilih kelas terlebih dahulu, pilih nama Anda, lalu masukkan token kelas masing-masing.`;
+                            copyTextWithGfFeedback(shareText, "res-all-tokens");
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-bold text-violet-700 hover:text-violet-900 cursor-pointer"
+                        >
+                          {gfCopiedKey === "res-all-tokens" ? (
+                            <>
+                              <Check className="w-3 h-3 text-emerald-600" />
+                              <span className="text-emerald-700">Semua Tersalin!</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              <span>Salin Link &amp; Semua Token</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+
+                      <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                        {Object.entries(googleFormExportModal.result.classTokens).map(([cls, tok]) => {
+                          const classStudents = studentsList
+                            .filter((stu) => stu && doesStudentClassMatch(String(stu.kelas || ""), cls))
+                            .sort((a, b) => extractStudentDisplayName(a).localeCompare(extractStudentDisplayName(b), "id"));
+                          const isExpanded = gfExpandedClass === cls;
+                          const shareLink =
+                            googleFormExportModal.result?.gateUrl ||
+                            googleFormExportModal.result?.responderUri ||
+                            "";
+
+                          return (
+                            <div
+                              key={`res-tok-${cls}`}
+                              className="rounded-xl border border-slate-200 bg-slate-50 overflow-hidden"
+                            >
+                              <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="text-xs font-bold text-slate-900">Kelas {cls}</div>
+                                  <div className="text-[10px] text-slate-500">
+                                    {googleFormExportModal.result?.classStudentCounts?.[cls] || classStudents.length} nama siswa dimuat di dropdown
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <span className="px-2.5 py-1 rounded-lg bg-slate-900 text-[#85cc00] text-xs font-mono font-black tracking-wider">
+                                    {tok}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => copyTextWithGfFeedback(tok, `res-cls-${cls}`)}
+                                    className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-bold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    {gfCopiedKey === `res-cls-${cls}` ? (
+                                      <>
+                                        <Check className="w-3 h-3 text-emerald-600" />
+                                        <span className="text-emerald-700">Tersalin</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="w-3 h-3" />
+                                        <span>Salin</span>
+                                      </>
+                                    )}
+                                  </button>
+                                  {classStudents.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setGfExpandedClass(isExpanded ? null : cls)}
+                                      className="px-2.5 py-1 rounded-lg bg-violet-100 hover:bg-violet-200 text-[11px] font-bold text-violet-800 cursor-pointer"
+                                    >
+                                      {isExpanded ? "Tutup Siswa" : `Token Siswa (${classStudents.length})`}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              {isExpanded && classStudents.length > 0 && (
+                                <div className="bg-white border-t border-slate-200 divide-y divide-slate-100 max-h-40 overflow-y-auto">
+                                  {classStudents.map((stu, sIdx) => {
+                                    const stuName = extractStudentDisplayName(stu);
+                                    const stuTokenKey = `res-stu-tok-${cls}-${stu.nisn || stu.id || sIdx}`;
+                                    const stuMsgKey = `res-stu-msg-${cls}-${stu.nisn || stu.id || sIdx}`;
+                                    const studentMessage = `Halo ${stuName} (Kelas ${cls}),\nLink Ujian: ${shareLink}\nToken Masuk Ujian: ${tok}`;
+                                    return (
+                                      <div
+                                        key={stuTokenKey}
+                                        className="px-3 py-1.5 flex items-center justify-between gap-2 text-xs"
+                                      >
+                                        <div className="min-w-0 truncate font-medium text-slate-800">
+                                          <span className="text-slate-400 mr-1.5">{sIdx + 1}.</span>
+                                          {stuName}
+                                        </div>
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                          <span className="font-mono text-[11px] font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded">
+                                            {tok}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => copyTextWithGfFeedback(tok, stuTokenKey)}
+                                            className="px-2 py-1 rounded-lg border border-slate-200 hover:bg-slate-100 text-[10px] font-bold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                                            title={`Salin token saja untuk ${stuName}`}
+                                          >
+                                            {gfCopiedKey === stuTokenKey ? (
+                                              <>
+                                                <Check className="w-3 h-3 text-emerald-600" />
+                                                <span className="text-emerald-700">Tersalin</span>
+                                              </>
+                                            ) : (
+                                              <>
+                                                <Copy className="w-3 h-3" />
+                                                <span>Salin Token</span>
+                                              </>
+                                            )}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => copyTextWithGfFeedback(studentMessage, stuMsgKey)}
+                                            className="px-2 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-[10px] font-bold text-white inline-flex items-center gap-1 cursor-pointer"
+                                            title={`Salin pesan + link + token untuk ${stuName}`}
+                                          >
+                                            {gfCopiedKey === stuMsgKey ? (
+                                              <>
+                                                <Check className="w-3 h-3" />
+                                                <span>Tersalin</span>
+                                              </>
+                                            ) : (
+                                              <>
+                                                <Copy className="w-3 h-3" />
+                                                <span>Salin Pesan</span>
+                                              </>
+                                            )}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <div className="p-3 rounded-xl bg-amber-50/80 border border-amber-200 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold text-amber-950">
+                            Ingin Google Form memblokir tombol &quot;Berikutnya&quot; jika siswa langsung membuka link Google Form?
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setGfShowAppsScript((v) => !v)}
+                            className="text-[11px] font-bold text-amber-800 hover:underline cursor-pointer"
+                          >
+                            {gfShowAppsScript ? "Sembunyikan Script" : "Kunci via Apps Script (1-Klik)"}
+                          </button>
+                        </div>
+                        {gfShowAppsScript && (
+                          <div className="space-y-2 pt-1">
+                            <p className="text-[11px] text-amber-900 leading-relaxed">
+                              Google Forms API belum menyediakan validasi input teks secara langsung. Salin script di bawah, buka <strong>Editor Form (Guru)</strong> &rarr; klik ikon titik tiga (<strong>&vellip;</strong>) &rarr; <strong>Apps Script</strong> &rarr; tempel &amp; klik <strong>Run</strong> sekali:
+                            </p>
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const res = googleFormExportModal.result;
+                                  if (!res) return;
+                                  const scriptText = buildGoogleFormTokenValidationScript(res.formId, res.classTokens);
+                                  copyTextWithGfFeedback(scriptText, "res-apps-script");
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                              >
+                                {gfCopiedKey === "res-apps-script" ? (
+                                  <>
+                                    <Check className="w-3 h-3" />
+                                    <span>Script Tersalin!</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3 h-3" />
+                                    <span>Salin Script Kunci Token</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-slate-100">
+                    <a
+                      href={googleFormExportModal.result.editUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-4 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 inline-flex items-center gap-1.5"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Buka Editor Form (Guru)</span>
+                    </a>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {googleFormExportModal.result.gateUrl && (
+                        <a
+                          href={googleFormExportModal.result.gateUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black inline-flex items-center gap-1.5 shadow-sm"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          <span>Uji Gerbang Token</span>
+                        </a>
+                      )}
+                      <a
+                        href={googleFormExportModal.result.responderUri}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-4 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-black inline-flex items-center gap-1.5 shadow-sm"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Buka Form Siswa</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => setGoogleFormExportModal((prev) => ({ ...prev, isOpen: false }))}
+                        className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-800 cursor-pointer"
+                      >
+                        Tutup
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Edit Exam & Duration Modal */}
       <EditExamModal

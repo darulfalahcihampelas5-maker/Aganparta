@@ -688,7 +688,8 @@ Instruksi Tambahan:
 1. Ekstrak pertanyaan, tipe soal, pilihan opsi, dan kunci jawaban dari teks di atas secara akurat.
 2. ${formatInstruction}
 3. Untuk setiap soal wajib isi field "indikator" berupa Tujuan Indikator Pencapaian Kompetensi (IPK) yang JELAS, LENGKAP, MUDAH DIPAHAMI SISWA, dan menyatu langsung dengan materi yang diujikan serta isi pertanyaan soal (tidak membocorkan langsung teks opsi kunci jawaban). Awali dengan "Peserta didik mampu ..." atau "Disajikan [konteks soal/materi], peserta didik mampu ...".
-4. Untuk setiap soal wajib isi field "lingkupMateri" berupa Ruang Lingkup Materi yang jelas dan lengkap (5–10 kata) yang menghubungkan materi ajar dengan sub-konsep yang diukur pada soal (misal: "Sistem Komputer: Peran dan Fungsi Unit Pemroses CPU", bukan sekadar 2 kata umum dan tidak menyalin opsi jawaban benar).`;
+4. Untuk setiap soal wajib isi field "lingkupMateri" berupa Ruang Lingkup Materi yang jelas dan lengkap (5–10 kata) yang menghubungkan materi ajar dengan sub-konsep yang diukur pada soal (misal: "Sistem Komputer: Peran dan Fungsi Unit Pemroses CPU", bukan sekadar 2 kata umum dan tidak menyalin opsi jawaban benar).
+5. Untuk setiap soal wajib isi field "explanation" berupa penjelasan/pembahasan jawaban yang jelas, edukatif, dan ringkas (2–3 kalimat) yang menjelaskan mengapa jawaban benar tersebut tepat dan konsep singkat yang mendasarinya.`;
       } else {
         prompt = `Buatlah ${questionCount} soal berkualitas tinggi (berstandar AKM/UTBK jika relevan) dalam bahasa Indonesia untuk mata pelajaran "${subject}" dengan bahasan Bab: "${bab}"`;
         
@@ -704,7 +705,7 @@ Instruksi Tambahan:
           prompt += `, rincian materi / fokus soal: "${description}"`;
         }
         
-        prompt += `.\n\nAturan Format Soal:\n${formatInstruction}\n\nAturan Kisi-Kisi (Ruang Lingkup Materi & Tujuan Indikator Pencapaian Kompetensi):\n- Untuk setiap soal wajib isi field "indikator" berupa kalimat Tujuan Indikator Pencapaian Kompetensi (mulai dengan "Peserta didik mampu ..." atau "Disajikan ..., peserta didik mampu ...", 12–24 kata) yang SEMPURNA, LENGKAP, JELAS, dan MUDAH DIPAHAMI SISWA. Kalimat indikator harus merujuk langsung pada materi yang diujikan serta hal spesifik yang ditanyakan oleh soal tersebut tanpa membocorkan langsung opsi kunci jawaban.\n- Untuk setiap soal wajib isi field "lingkupMateri" berupa Ruang Lingkup Materi yang deskriptif dan jelas (5–10 kata, mencakup topik materi utama dan sub-bahasan soal, misal: "Pengolahan Data Spreadsheet: Penggunaan Rumus Statistik Dasar" atau "Keamanan Digital: Pencegahan Phishing dan Perlindungan OTP"). Jangan hanya 2 kata umum dan jangan menyalin mentah opsi jawaban benar.`;
+        prompt += `.\n\nAturan Format Soal:\n${formatInstruction}\n\nAturan Kisi-Kisi & Pembahasan:\n- Untuk setiap soal wajib isi field "indikator" berupa kalimat Tujuan Indikator Pencapaian Kompetensi (mulai dengan "Peserta didik mampu ..." atau "Disajikan ..., peserta didik mampu ...", 12–24 kata) yang SEMPURNA, LENGKAP, JELAS, dan MUDAH DIPAHAMI SISWA. Kalimat indikator harus merujuk langsung pada materi yang diujikan serta hal spesifik yang ditanyakan oleh soal tersebut tanpa membocorkan langsung opsi kunci jawaban.\n- Untuk setiap soal wajib isi field "lingkupMateri" berupa Ruang Lingkup Materi yang deskriptif dan jelas (5–10 kata, mencakup topik materi utama dan sub-bahasan soal, misal: "Pengolahan Data Spreadsheet: Penggunaan Rumus Statistik Dasar" atau "Keamanan Digital: Pencegahan Phishing dan Perlindungan OTP"). Jangan hanya 2 kata umum dan jangan menyalin mentah opsi jawaban benar.\n- Untuk setiap soal wajib isi field "explanation" berupa penjelasan/pembahasan kunci jawaban yang jelas dan mudah dipahami siswa (2–3 kalimat).`;
       }
 
       // Handle YouTube URLs (up to 3 links)
@@ -788,9 +789,13 @@ Instruksi Tambahan:
                 levelKognitif: {
                   type: Type.STRING,
                   description: "Level kognitif soal: L1 (Pemahaman), L2 (Penerapan), atau L3 (Penalaran)"
+                },
+                explanation: {
+                  type: Type.STRING,
+                  description: "Penjelasan/pembahasan jawaban benar yang jelas dan edukatif (2-3 kalimat dalam bahasa Indonesia)"
                 }
               },
-              required: ["text", "options", "correctIndex", "indikator", "lingkupMateri"]
+              required: ["text", "options", "correctIndex", "indikator", "lingkupMateri", "explanation"]
             }
           }
         }
@@ -819,6 +824,7 @@ Instruksi Tambahan:
           indikator: String(q.indikator || "").trim(),
           lingkupMateri: String(q.lingkupMateri || "").trim(),
           levelKognitif: String(q.levelKognitif || "").trim(),
+          explanation: String(q.explanation || "").trim(),
         };
       }) : [];
       res.json({ questions });
@@ -828,6 +834,65 @@ Instruksi Tambahan:
         error: "Gagal membuat soal ujian menggunakan AI.", 
         details: error.message || String(error),
         stack: error.stack
+      });
+    }
+  });
+
+  // API Route to generate explanations for existing exam questions that don't have one yet
+  app.post("/api/generate-exam-explanations", async (req, res) => {
+    try {
+      const { subject, title, questions } = req.body || {};
+      if (!Array.isArray(questions) || questions.length === 0) {
+        return res.status(400).json({ error: "Daftar soal kosong." });
+      }
+
+      const itemsSummary = questions.slice(0, 60).map((q: any, idx: number) => {
+        const qType = q?.type || (Array.isArray(q?.options) && q.options.length > 0 ? "multiple_choice" : "essay");
+        const correctIdx = typeof q?.correctIndex === "number" ? q.correctIndex : 0;
+        const correctOpt = qType === "multiple_choice" && Array.isArray(q?.options)
+          ? `${String.fromCharCode(65 + correctIdx)}. ${String(q.options[correctIdx] || "")}`
+          : String(q?.correctAnswerText || "");
+        return {
+          index: idx,
+          text: String(q?.text || "").slice(0, 500),
+          correctAnswer: correctOpt.slice(0, 250),
+        };
+      });
+
+      const prompt = `Buatlah penjelasan/pembahasan jawaban benar yang jelas, ringkas, dan edukatif dalam bahasa Indonesia (1–3 kalimat per soal) untuk soal-soal ujian berikut:
+Mata Pelajaran: ${subject || "Informatika"}
+Judul Ujian: ${title || "Ujian Kompetensi"}
+
+Daftar Soal & Kunci Jawaban:
+${JSON.stringify(itemsSummary, null, 2)}
+
+Kembalikan array JSON berisi objek { index, explanation } dengan urutan index yang sama persis.`;
+
+      const response = await generateContentWithFallback({
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        config: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                index: { type: Type.INTEGER },
+                explanation: { type: Type.STRING },
+              },
+              required: ["index", "explanation"],
+            },
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text || "[]").trim());
+      res.json({ explanations: Array.isArray(parsed) ? parsed : [] });
+    } catch (error: any) {
+      console.warn("Error generating exam explanations:", error?.message || error);
+      res.status(500).json({
+        error: "Gagal membuat pembahasan soal otomatis.",
+        details: error?.message || String(error),
       });
     }
   });
@@ -1652,7 +1717,9 @@ Instruksi Output:
         viteInstance = await createViteServer({
           server: {
             middlewareMode: true,
-            ...(disableHmr ? { hmr: false, ws: false, watch: null } : {}),
+            hmr: false,
+            ws: false,
+            ...(disableHmr ? { watch: null } : {}),
           },
           appType: "spa",
         });
@@ -1666,6 +1733,22 @@ Instruksi Output:
     app.use(async (req, res, next) => {
       if (!viteMiddleware && viteReadyPromise) {
         await viteReadyPromise;
+      }
+      if (req.path === "/@vite/client" && viteInstance) {
+        try {
+          const transformed = await viteInstance.transformRequest("/@vite/client");
+          if (transformed?.code) {
+            const cleanCode = transformed.code.replace(
+              "transport.connect(createHMRHandler(handleMessage));",
+              "console.debug('[vite] HMR WebSocket disabled.');"
+            );
+            res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+            res.setHeader("Cache-Control", "no-store");
+            return res.status(200).send(cleanCode);
+          }
+        } catch (err) {
+          console.warn("[Server] Failed to serve patched /@vite/client:", err);
+        }
       }
       if (viteMiddleware) {
         return viteMiddleware(req, res, next);

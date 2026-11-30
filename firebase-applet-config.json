@@ -1,12 +1,11 @@
 {
-  "projectId": "isometric-density-gd2jw",
-  "appId": "1:369490798032:web:51c0810c5cc801e6fc05d5",
-  "apiKey": "AIzaSyD_tW8Opsi6ldKKomNM_e6JzmFGgmFro1I",
-  "authDomain": "isometric-density-gd2jw.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-sipinterapp-b6b570ca-f030-4ca8-b7cf-c83c6e4299ce",
-  "storageBucket": "isometric-density-gd2jw.firebasestorage.app",
-  "messagingSenderId": "369490798032",
+  "projectId": "data-base-tugas-siswa",
+  "appId": "1:937920097760:web:1eb29dd43fa87778f58f85",
+  "apiKey": "AIzaSyDZfhDkdpoN-LwWcm2M3vXqSSZYBkpoLuA",
+  "authDomain": "data-base-tugas-siswa.firebaseapp.com",
+  "storageBucket": "data-base-tugas-siswa.firebasestorage.app",
+  "messagingSenderId": "937920097760",
   "measurementId": "",
-  "oAuthClientId": "369490798032-s6v734a56o6mha8b8b4d9jjeev0d5kq8.apps.googleusercontent.com",
+  "oAuthClientId": "937920097760-s9ltu3gb5nls9flq49qgli0olejnvbr0.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }
