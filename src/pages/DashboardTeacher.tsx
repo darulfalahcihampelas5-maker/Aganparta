@@ -1,6 +1,7 @@
 import { SimulasiBKSettings } from "../components/teacher/SimulasiBKSettings";
 import { QuotaStatusWidget } from "../components/teacher/QuotaStatusWidget";
 import { DatabaseMaintenanceModal } from "../components/teacher/DatabaseMaintenanceModal";
+import { GoogleFormSyncModal } from "../components/teacher/GoogleFormSyncModal";
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "motion/react";
@@ -1263,6 +1264,13 @@ export default function DashboardTeacher() {
   });
   const [isRefreshingGfStudents, setIsRefreshingGfStudents] = useState(false);
   const [gfCopiedKey, setGfCopiedKey] = useState<string | null>(null);
+  const [googleFormSyncModal, setGoogleFormSyncModal] = useState<{
+    isOpen: boolean;
+    examId?: string;
+    formUrlOrId?: string;
+  }>({
+    isOpen: false,
+  });
   const [gfExpandedClass, setGfExpandedClass] = useState<string | null>(null);
   const [gfShowAppsScript, setGfShowAppsScript] = useState(false);
   const [kisiKisiList, setKisiKisiList] = useState<any[]>([]);
@@ -4269,6 +4277,7 @@ export default function DashboardTeacher() {
 
       if (targetExam.id) {
         const updatedPatch = {
+          googleFormId: exportResult.formId,
           googleFormUrl: exportResult.responderUri,
           googleFormEditUrl: exportResult.editUrl,
           googleFormGateUrl: gateUrl,
@@ -4295,6 +4304,7 @@ export default function DashboardTeacher() {
         isExporting: false,
         exam: {
           ...enrichedExam,
+          googleFormId: exportResult.formId,
           googleFormUrl: exportResult.responderUri,
           googleFormEditUrl: exportResult.editUrl,
           googleFormGateUrl: gateUrl,
@@ -4310,6 +4320,55 @@ export default function DashboardTeacher() {
         error: err?.message || "Gagal mengekspor soal ke Google Form.",
       }));
     }
+  };
+
+  const handleGoogleFormSyncSuccess = ({
+    exam: syncedExam,
+    formId,
+    savedGrades,
+  }: {
+    exam: any;
+    formId: string;
+    savedGrades: any[];
+  }) => {
+    setFinalGradesList((prev) => {
+      const next = [...prev];
+      savedGrades.forEach((fg) => {
+        const idx = next.findIndex(
+          (item) =>
+            item.id === fg.id ||
+            ((item.examId === fg.examId || item.assignmentId === fg.assignmentId) &&
+              item.nisn === fg.nisn)
+        );
+        if (idx >= 0) {
+          next[idx] = { ...next[idx], ...fg };
+        } else {
+          next.push(fg);
+        }
+      });
+      setLocalCache("firas_cache_final_grades", next);
+      return next;
+    });
+
+    if (syncedExam?.id) {
+      const syncPatch = {
+        googleFormId: formId,
+        lastGoogleFormSyncAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      setExamsList((prev) => {
+        const next = prev.map((e) => (e.id === syncedExam.id ? { ...e, ...syncPatch } : e));
+        setLocalCache("firas_cache_exams_v2", next);
+        return next;
+      });
+      void setDoc(doc(db, "exams", syncedExam.id), syncPatch, { merge: true }).catch(() => {});
+    }
+
+    showAlert(
+      "Sinkronisasi Nilai Berhasil",
+      `${savedGrades.length} nilai siswa dari Google Form berhasil dimasukkan ke tabel Buku Nilai.`,
+      "alert"
+    );
   };
 
   const handleSaveExamKisiDriveUrl = async (examObj: any, driveUrl: string) => {
@@ -11572,8 +11631,8 @@ export default function DashboardTeacher() {
 
                                 {/* Right Controls: Symmetrical, Parallel & Modern Action Toolbar */}
                                 <div className="flex flex-col 2xl:flex-row items-stretch 2xl:items-center gap-3 w-full xl:w-auto xl:justify-end">
-                                  {/* Group A: Manajemen Kolom & Nilai (4 Buttons) */}
-                                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                                  {/* Group A: Manajemen Kolom & Nilai (5 Buttons) */}
+                                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
                                     <button
                                       onClick={() => setIsAddManualColumnOpen(true)}
                                       className="h-10 px-3.5 sm:px-4 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-2 active:scale-95 shadow-sm hover:shadow cursor-pointer whitespace-nowrap"
@@ -11610,6 +11669,16 @@ export default function DashboardTeacher() {
                                     >
                                       <Edit className="w-4 h-4 shrink-0" />
                                       <span>{isEditingRekapTable ? "Selesai Edit" : "Edit Nilai"}</span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => setGoogleFormSyncModal({ isOpen: true })}
+                                      className="col-span-2 sm:col-span-1 h-10 px-3.5 sm:px-4 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-2 active:scale-95 shadow-sm hover:shadow cursor-pointer whitespace-nowrap"
+                                      title="Tarik & Sinkronkan Nilai Ujian dari Google Form langsung ke Buku Nilai"
+                                    >
+                                      <RefreshCw className="w-4 h-4 shrink-0" />
+                                      <span>Tarik G-Form</span>
                                     </button>
                                   </div>
 
@@ -13928,9 +13997,25 @@ export default function DashboardTeacher() {
                                                 target="_blank"
                                                 rel="noopener noreferrer"
                                                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-violet-50 text-violet-700 border border-violet-200 hover:bg-violet-100"
+                                                title="Buka Link Pengisian Google Form (Siswa)"
                                               >
                                                 <ClipboardList className="w-2.5 h-2.5" />
                                                 Google Form
+                                              </a>
+                                            )}
+                                            {(exam.googleFormEditUrl || exam.googleFormId) && (
+                                              <a
+                                                href={
+                                                  exam.googleFormEditUrl ||
+                                                  `https://docs.google.com/forms/d/${encodeURIComponent(String(exam.googleFormId))}/edit`
+                                                }
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100"
+                                                title="Buka Halaman Editor Google Form (Khusus Guru)"
+                                              >
+                                                <ExternalLink className="w-2.5 h-2.5" />
+                                                Editor G-Form
                                               </a>
                                             )}
                                           </div>
@@ -14028,6 +14113,28 @@ export default function DashboardTeacher() {
                                             <ClipboardList className="w-3.5 h-3.5" />
                                             <span className="hidden xl:inline">G-Form</span>
                                           </button>
+                                          {(exam.googleFormUrl || exam.googleFormEditUrl || exam.googleFormId) && (
+                                            <button
+                                              type="button"
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                setGoogleFormSyncModal({
+                                                  isOpen: true,
+                                                  examId: exam.id,
+                                                  formUrlOrId:
+                                                    exam.googleFormId ||
+                                                    exam.googleFormEditUrl ||
+                                                    exam.googleFormUrl ||
+                                                    "",
+                                                });
+                                              }}
+                                              className="px-2.5 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-xl transition-all cursor-pointer shadow-xs active:scale-95 flex items-center gap-1.5 text-[11px] font-black uppercase tracking-wider"
+                                              title="Tarik & Sinkronkan Nilai dari Google Form ke Buku Nilai"
+                                            >
+                                              <RefreshCw className="w-3.5 h-3.5" />
+                                              <span className="hidden xl:inline">Tarik Nilai</span>
+                                            </button>
+                                          )}
                                           <button
                                             onClick={(e) => {
                                               e.stopPropagation();
@@ -16992,15 +17099,51 @@ export default function DashboardTeacher() {
                         <div className="text-xs text-emerald-900">
                           Ujian ini sudah pernah diekspor sebelumnya.
                         </div>
-                        <a
-                          href={googleFormExportModal.exam.googleFormUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 hover:underline shrink-0"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          <span>Buka Form Lama</span>
-                        </a>
+                        <div className="flex flex-wrap items-center gap-3 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const targetEx = googleFormExportModal.exam;
+                              setGoogleFormExportModal((prev) => ({ ...prev, isOpen: false }));
+                              setGoogleFormSyncModal({
+                                isOpen: true,
+                                examId: targetEx?.id,
+                                formUrlOrId:
+                                  targetEx?.googleFormId ||
+                                  targetEx?.googleFormEditUrl ||
+                                  targetEx?.googleFormUrl ||
+                                  "",
+                              });
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>Tarik Nilai ke Buku Nilai</span>
+                          </button>
+                          {(googleFormExportModal.exam.googleFormEditUrl || googleFormExportModal.exam.googleFormId) && (
+                            <a
+                              href={
+                                googleFormExportModal.exam.googleFormEditUrl ||
+                                `https://docs.google.com/forms/d/${encodeURIComponent(String(googleFormExportModal.exam.googleFormId))}/edit`
+                              }
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-800 hover:underline"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>Buka Editor Form (Guru)</span>
+                            </a>
+                          )}
+                          <a
+                            href={googleFormExportModal.exam.googleFormUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 hover:underline"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Buka Form Lama</span>
+                          </a>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -17345,6 +17488,23 @@ export default function DashboardTeacher() {
                       <span>Buka Editor Form (Guru)</span>
                     </a>
                     <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetEx = googleFormExportModal.exam;
+                          const formId = googleFormExportModal.result?.formId;
+                          setGoogleFormExportModal((prev) => ({ ...prev, isOpen: false }));
+                          setGoogleFormSyncModal({
+                            isOpen: true,
+                            examId: targetEx?.id,
+                            formUrlOrId: formId || targetEx?.googleFormEditUrl || "",
+                          });
+                        }}
+                        className="px-4 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-black inline-flex items-center gap-1.5 shadow-sm cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Tarik Nilai ke Buku Nilai</span>
+                      </button>
                       {googleFormExportModal.result.gateUrl && (
                         <a
                           href={googleFormExportModal.result.gateUrl}
@@ -17380,6 +17540,17 @@ export default function DashboardTeacher() {
           </div>
         </div>
       )}
+
+      <GoogleFormSyncModal
+        isOpen={googleFormSyncModal.isOpen}
+        onClose={() => setGoogleFormSyncModal({ isOpen: false })}
+        examsList={examsList}
+        studentsList={studentsList}
+        finalGradesList={finalGradesList}
+        initialExamId={googleFormSyncModal.examId}
+        initialFormUrlOrId={googleFormSyncModal.formUrlOrId}
+        onSyncSuccess={handleGoogleFormSyncSuccess}
+      />
 
       {/* Edit Exam & Duration Modal */}
       <EditExamModal

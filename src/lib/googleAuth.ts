@@ -3,11 +3,13 @@ import { auth } from './firebase';
 
 export const GOOGLE_DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 export const GOOGLE_FORMS_BODY_SCOPE = 'https://www.googleapis.com/auth/forms.body';
+export const GOOGLE_FORMS_RESPONSES_SCOPE = 'https://www.googleapis.com/auth/forms.responses.readonly';
 
 const provider = new GoogleAuthProvider();
 // Request Workspace scopes
 provider.addScope(GOOGLE_DRIVE_FILE_SCOPE);
 provider.addScope(GOOGLE_FORMS_BODY_SCOPE);
+provider.addScope(GOOGLE_FORMS_RESPONSES_SCOPE);
 provider.setCustomParameters({
   prompt: 'consent',
   access_type: 'offline'
@@ -85,7 +87,11 @@ export const googleSignIn = async (): Promise<{ user: User; accessToken: string 
       throw new Error('Failed to get access token from Firebase Auth');
     }
 
-    cacheToken(credential.accessToken, [GOOGLE_DRIVE_FILE_SCOPE, GOOGLE_FORMS_BODY_SCOPE]);
+    cacheToken(credential.accessToken, [
+      GOOGLE_DRIVE_FILE_SCOPE,
+      GOOGLE_FORMS_BODY_SCOPE,
+      GOOGLE_FORMS_RESPONSES_SCOPE,
+    ]);
     return { user: result.user, accessToken: credential.accessToken };
   } catch (error: any) {
     console.warn('Sign in error:', error);
@@ -99,38 +105,31 @@ export const getAccessToken = async (): Promise<string | null> => {
   return readCachedToken();
 };
 
-export const verifyTokenHasScope = async (token: string, requiredScope: string): Promise<boolean> => {
+export const verifyTokenHasScopes = async (token: string, requiredScopes: string[]): Promise<boolean> => {
   if (!token) return false;
-  if (inMemoryGrantedScopes.includes(requiredScope)) {
-    try {
-      const res = await fetch(`https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=${encodeURIComponent(token)}`);
-      if (!res.ok) return false;
-      const info = await res.json();
-      const scopes = String(info?.scope || '').split(/\s+/).filter(Boolean);
-      inMemoryGrantedScopes = scopes;
-      return scopes.includes(requiredScope);
-    } catch {
-      return false;
-    }
-  }
   try {
     const res = await fetch(`https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=${encodeURIComponent(token)}`);
     if (!res.ok) return false;
     const info = await res.json();
     const scopes = String(info?.scope || '').split(/\s+/).filter(Boolean);
     inMemoryGrantedScopes = scopes;
-    return scopes.includes(requiredScope);
+    return requiredScopes.every((s) => scopes.includes(s));
   } catch {
     return false;
   }
 };
 
+export const verifyTokenHasScope = async (token: string, requiredScope: string): Promise<boolean> => {
+  return verifyTokenHasScopes(token, [requiredScope]);
+};
+
 export const ensureGoogleWorkspaceToken = async (
-  requiredScope: string = GOOGLE_FORMS_BODY_SCOPE
+  requiredScopes: string | string[] = GOOGLE_FORMS_BODY_SCOPE
 ): Promise<{ user?: User; accessToken: string }> => {
+  const scopesList = Array.isArray(requiredScopes) ? requiredScopes : [requiredScopes];
   const existingToken = readCachedToken();
   if (existingToken) {
-    const valid = await verifyTokenHasScope(existingToken, requiredScope);
+    const valid = await verifyTokenHasScopes(existingToken, scopesList);
     if (valid) {
       return { accessToken: existingToken };
     }
