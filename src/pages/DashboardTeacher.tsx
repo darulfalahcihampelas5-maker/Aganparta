@@ -17546,6 +17546,7 @@ export default function DashboardTeacher() {
         onClose={() => setGoogleFormSyncModal({ isOpen: false })}
         examsList={examsList}
         studentsList={studentsList}
+        classesList={classesList}
         finalGradesList={finalGradesList}
         initialExamId={googleFormSyncModal.examId}
         initialFormUrlOrId={googleFormSyncModal.formUrlOrId}

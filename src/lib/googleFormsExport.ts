@@ -405,9 +405,11 @@ export async function exportExamToGoogleForm({
         settings: {
           quizSettings: {
             isQuiz: true,
+            // Disable immediate grade release so score is not shown upon submit
+            releaseGradesType: "MANUAL",
           },
         },
-        updateMask: "quizSettings.isQuiz",
+        updateMask: "quizSettings.isQuiz,quizSettings.releaseGradesType",
       },
     },
     {

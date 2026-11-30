@@ -4,6 +4,7 @@ import {
   AlertCircle,
   CheckCircle2,
   ClipboardList,
+  Copy,
   ExternalLink,
   RefreshCw,
   Search,
@@ -26,7 +27,7 @@ import {
   GOOGLE_FORMS_BODY_SCOPE,
   GOOGLE_FORMS_RESPONSES_SCOPE,
 } from "../../lib/googleAuth";
-import { extractStudentDisplayName } from "../../lib/googleFormsExport";
+import { extractStudentDisplayName, doesStudentClassMatch } from "../../lib/googleFormsExport";
 import {
   FetchGoogleFormResponsesResult,
   fetchGoogleFormResponsesForSync,
@@ -39,6 +40,7 @@ export interface GoogleFormSyncModalProps {
   onClose: () => void;
   examsList: any[];
   studentsList: any[];
+  classesList: any[];
   finalGradesList: any[];
   initialExamId?: string;
   initialFormUrlOrId?: string;
@@ -54,6 +56,7 @@ export const GoogleFormSyncModal: React.FC<GoogleFormSyncModalProps> = ({
   onClose,
   examsList,
   studentsList,
+  classesList = [],
   finalGradesList,
   initialExamId,
   initialFormUrlOrId,
@@ -65,6 +68,7 @@ export const GoogleFormSyncModal: React.FC<GoogleFormSyncModalProps> = ({
   const [scaleTo100, setScaleTo100] = useState<boolean>(true);
   const [overwriteExisting, setOverwriteExisting] = useState<boolean>(true);
   const [searchFilter, setSearchFilter] = useState<string>("");
+  const [selectedClassFilter, setSelectedClassFilter] = useState<string>("SEMUA_KELAS");
 
   const [isFetching, setIsFetching] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
@@ -110,6 +114,7 @@ export const GoogleFormSyncModal: React.FC<GoogleFormSyncModalProps> = ({
     setFetchResult(null);
     setCandidates([]);
     setSearchFilter("");
+    setSelectedClassFilter("SEMUA_KELAS");
 
     const defaultExam =
       (initialExamId ? sortedExams.find((e) => e.id === initialExamId) : null) ||
@@ -285,16 +290,28 @@ export const GoogleFormSyncModal: React.FC<GoogleFormSyncModalProps> = ({
 
   const filteredCandidates = useMemo(() => {
     const q = searchFilter.trim().toLowerCase();
-    if (!q) return candidates;
-    return candidates.filter(
-      (c) =>
-        c.responseName.toLowerCase().includes(q) ||
-        c.matchedStudentName.toLowerCase().includes(q) ||
-        c.responseClass.toLowerCase().includes(q) ||
-        c.matchedKelas.toLowerCase().includes(q) ||
-        c.matchedNisn.toLowerCase().includes(q)
-    );
-  }, [candidates, searchFilter]);
+    const clsFilter = selectedClassFilter;
+
+    return candidates.filter((c) => {
+      // 1. Class filter check
+      if (clsFilter && clsFilter !== "SEMUA_KELAS") {
+        const studentCls = c.matchedKelas || c.responseClass || "";
+        if (!doesStudentClassMatch(studentCls, clsFilter)) {
+          return false;
+        }
+      }
+
+      // 2. Search query check
+      if (q) {
+        const matchName = c.responseName.toLowerCase().includes(q) || c.matchedStudentName.toLowerCase().includes(q);
+        const matchClass = c.responseClass.toLowerCase().includes(q) || c.matchedKelas.toLowerCase().includes(q);
+        const matchNisn = c.matchedNisn.toLowerCase().includes(q);
+        if (!matchName && !matchClass && !matchNisn) return false;
+      }
+
+      return true;
+    });
+  }, [candidates, searchFilter, selectedClassFilter]);
 
   const selectedReadyRows = useMemo(
     () => candidates.filter((c) => c.selected && Boolean(c.matchedNisn)),
@@ -521,17 +538,45 @@ export const GoogleFormSyncModal: React.FC<GoogleFormSyncModalProps> = ({
               </div>
 
               <div>
-                <label className="block text-[11px] font-black uppercase tracking-wider text-slate-600 mb-1">
-                  2. Link Editor / ID Google Form
-                </label>
-                <input
-                  type="text"
-                  value={formUrlInput}
-                  onChange={(e) => setFormUrlInput(e.target.value)}
-                  disabled={isFetching || isSaving}
-                  placeholder="https://docs.google.com/forms/d/.../edit atau Form ID"
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-600"
-                />
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-[11px] font-black uppercase tracking-wider text-slate-600">
+                    2. Link Editor / ID Google Form
+                  </label>
+                  {formUrlInput.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(formUrlInput.trim());
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 hover:text-emerald-800 cursor-pointer"
+                      title="Salin Link Editor / ID Google Form"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>Salin Link</span>
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <input
+                    type="text"
+                    value={formUrlInput}
+                    onChange={(e) => setFormUrlInput(e.target.value)}
+                    disabled={isFetching || isSaving}
+                    placeholder="https://docs.google.com/forms/d/.../edit atau Form ID"
+                    className="w-full px-3 py-2 pr-16 rounded-xl border border-slate-300 bg-white text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-600"
+                  />
+                  {formUrlInput.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(formUrlInput.trim());
+                      }}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[10px] font-bold cursor-pointer"
+                    >
+                      Salin
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -654,25 +699,44 @@ export const GoogleFormSyncModal: React.FC<GoogleFormSyncModalProps> = ({
                 </div>
               ) : (
                 <>
-                  {/* Toolbar */}
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                    <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={overwriteExisting}
-                        onChange={(e) => handleToggleOverwrite(e.target.checked)}
-                        className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
-                      />
-                      <span>Timpa nilai yang sudah ada di Buku Nilai</span>
-                    </label>
+                  {/* Toolbar & Class Filter */}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-slate-50 p-3 rounded-2xl border border-slate-200">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={overwriteExisting}
+                          onChange={(e) => handleToggleOverwrite(e.target.checked)}
+                          className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                        />
+                        <span>Timpa nilai yang sudah ada di Buku Nilai</span>
+                      </label>
 
-                    <div className="relative w-full sm:w-64">
+                      {/* Class Filter Dropdown */}
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-bold text-slate-500">Kelas:</span>
+                        <select
+                          value={selectedClassFilter}
+                          onChange={(e) => setSelectedClassFilter(e.target.value)}
+                          className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-900 focus:outline-none focus:border-emerald-500 cursor-pointer"
+                        >
+                          <option value="SEMUA_KELAS">Semua Kelas</option>
+                          {classesList.map((c, idx) => (
+                            <option key={`sync-cls-${c.id || c.name || idx}-${idx}`} value={c.name}>
+                              {c.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="relative w-full sm:w-60">
                       <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                       <input
                         type="text"
                         value={searchFilter}
                         onChange={(e) => setSearchFilter(e.target.value)}
-                        placeholder="Cari nama atau kelas..."
+                        placeholder="Cari nama siswa..."
                         className="w-full pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-emerald-500"
                       />
                     </div>
@@ -715,119 +779,133 @@ export const GoogleFormSyncModal: React.FC<GoogleFormSyncModalProps> = ({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 bg-white">
-                          {filteredCandidates.map((row) => (
-                            <tr
-                              key={row.key}
-                              className={
-                                !row.matchedNisn
-                                  ? "bg-amber-50/60"
-                                  : row.selected
-                                  ? "bg-white hover:bg-slate-50"
-                                  : "bg-slate-50/70 opacity-60"
-                              }
-                            >
-                              <td className="p-2.5 text-center">
-                                <input
-                                  type="checkbox"
-                                  disabled={!row.matchedNisn}
-                                  checked={row.selected}
-                                  onChange={(e) => {
-                                    const checked = e.target.checked;
-                                    setCandidates((prev) =>
-                                      prev.map((c) =>
-                                        c.key === row.key ? { ...c, selected: checked } : c
-                                      )
-                                    );
-                                  }}
-                                  className="w-3.5 h-3.5 rounded border-slate-300 text-emerald-600 disabled:opacity-40"
-                                />
-                              </td>
-                              <td className="p-2.5">
-                                <div className="font-bold text-slate-900">
-                                  {row.responseName || "(Tanpa Nama)"}
-                                </div>
-                                <div className="text-[10px] text-slate-500 flex flex-wrap items-center gap-1.5 mt-0.5">
-                                  {row.responseClass && (
-                                    <span className="px-1.5 py-0.5 rounded bg-slate-100 font-bold text-slate-700">
-                                      {row.responseClass}
-                                    </span>
-                                  )}
-                                  {row.respondentEmail && <span>{row.respondentEmail}</span>}
-                                  {row.submissionCount > 1 && (
-                                    <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-bold">
-                                      {row.submissionCount}x submit
-                                    </span>
-                                  )}
-                                </div>
-                              </td>
-                              <td className="p-2.5">
-                                {row.matchConfidence !== "unmatched" && row.matchConfidence !== "manual" ? (
-                                  <div className="flex items-center justify-between gap-2">
-                                    <div>
-                                      <div className="font-bold text-emerald-800 flex items-center gap-1">
-                                        <UserCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                                        <span>{row.matchedStudentName}</span>
-                                      </div>
-                                      <div className="text-[10px] text-slate-500">
-                                        {row.matchedKelas} • NISN {row.matchedNisn}
-                                      </div>
-                                    </div>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleManualStudentMatch(row.key, "")}
-                                      className="text-[10px] text-slate-400 hover:text-slate-700 underline shrink-0 cursor-pointer"
-                                    >
-                                      Ubah
-                                    </button>
-                                  </div>
-                                ) : (
-                                  <select
-                                    value={row.matchedNisn}
-                                    onChange={(e) => handleManualStudentMatch(row.key, e.target.value)}
-                                    className="w-full max-w-[230px] px-2 py-1.5 rounded-lg border border-amber-300 bg-white text-[11px] font-semibold text-slate-800"
-                                  >
-                                    <option value="">-- Pilih Siswa SiPinter --</option>
-                                    {sortedStudents.map((stu) => (
-                                      <option key={stu.nisn} value={stu.nisn}>
-                                        {stu.kelas ? `[${stu.kelas}] ` : ""}
-                                        {stu.name} ({stu.nisn})
-                                      </option>
-                                    ))}
-                                  </select>
-                                )}
-                              </td>
-                              <td className="p-2.5 text-center font-mono text-slate-600">
-                                {row.rawScore}
-                                {row.maxPossiblePoints > 0 ? `/${row.maxPossiblePoints}` : ""}
-                              </td>
-                              <td className="p-2.5 text-center">
-                                <input
-                                  type="number"
-                                  min={0}
-                                  max={100}
-                                  value={row.selectedScore}
-                                  disabled={!row.matchedNisn}
-                                  onChange={(e) => handleScoreInputChange(row.key, e.target.value)}
-                                  className="w-16 h-7 text-center font-mono font-black text-slate-900 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:border-emerald-600 focus:bg-white disabled:opacity-50"
-                                />
-                              </td>
-                              <td className="p-2.5 text-center">
-                                {!row.matchedNisn ? (
-                                  <span className="inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
-                                    Pilih Siswa
-                                  </span>
-                                ) : row.existingGradeValue !== null ? (
-                                  <span className="inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-100 text-sky-800">
-                                    Update (Lama: {row.existingGradeValue})
-                                  </span>
-                                ) : (
-                                  <span className="inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
-                                    Nilai Baru
-                                  </span>
-                                )}
+                          {filteredCandidates.length === 0 ? (
+                            <tr>
+                              <td colSpan={6} className="p-6 text-center text-slate-400 text-xs">
+                                Tidak ada data respons yang cocok dengan filter kelas &ldquo;
+                                {selectedClassFilter}&rdquo;.
                               </td>
                             </tr>
-                          ))}
+                          ) : (
+                            filteredCandidates.map((row) => (
+                              <tr
+                                key={row.key}
+                                className={
+                                  !row.matchedNisn
+                                    ? "bg-amber-50/60"
+                                    : row.selected
+                                    ? "bg-white hover:bg-slate-50"
+                                    : "bg-slate-50/70 opacity-60"
+                                }
+                              >
+                                <td className="p-2.5 text-center">
+                                  <input
+                                    type="checkbox"
+                                    disabled={!row.matchedNisn}
+                                    checked={row.selected}
+                                    onChange={(e) => {
+                                      const checked = e.target.checked;
+                                      setCandidates((prev) =>
+                                        prev.map((c) =>
+                                          c.key === row.key ? { ...c, selected: checked } : c
+                                        )
+                                      );
+                                    }}
+                                    className="w-3.5 h-3.5 rounded border-slate-300 text-emerald-600 disabled:opacity-40"
+                                  />
+                                </td>
+                                <td className="p-2.5">
+                                  <div className="font-bold text-slate-900">
+                                    {row.responseName || "(Tanpa Nama)"}
+                                  </div>
+                                  <div className="text-[10px] text-slate-500 flex flex-wrap items-center gap-1.5 mt-0.5">
+                                    {row.responseClass && (
+                                      <span className="px-1.5 py-0.5 rounded bg-slate-100 font-bold text-slate-700">
+                                        {row.responseClass}
+                                      </span>
+                                    )}
+                                    {row.respondentEmail && <span>{row.respondentEmail}</span>}
+                                    {row.submissionCount > 1 && (
+                                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-bold">
+                                        {row.submissionCount}x submit
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+                                <td className="p-2.5">
+                                  {row.matchConfidence !== "unmatched" && row.matchConfidence !== "manual" ? (
+                                    <div className="flex items-center justify-between gap-2">
+                                      <div>
+                                        <div className="font-bold text-emerald-800 flex items-center gap-1">
+                                          <UserCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                          <span>{row.matchedStudentName}</span>
+                                        </div>
+                                        <div className="text-[10px] text-slate-500">
+                                          {row.matchedKelas} • NISN {row.matchedNisn}
+                                        </div>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleManualStudentMatch(row.key, "")}
+                                        className="text-[10px] text-slate-400 hover:text-slate-700 underline shrink-0 cursor-pointer"
+                                      >
+                                        Ubah
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <select
+                                      value={row.matchedNisn}
+                                      onChange={(e) => handleManualStudentMatch(row.key, e.target.value)}
+                                      className="w-full max-w-[230px] px-2 py-1.5 rounded-lg border border-amber-300 bg-white text-[11px] font-semibold text-slate-800"
+                                    >
+                                      <option value="">-- Pilih Siswa SiPinter --</option>
+                                      {sortedStudents
+                                        .filter((stu) => {
+                                          if (selectedClassFilter === "SEMUA_KELAS") return true;
+                                          return doesStudentClassMatch(stu.kelas, selectedClassFilter);
+                                        })
+                                        .map((stu) => (
+                                          <option key={stu.nisn} value={stu.nisn}>
+                                            {stu.kelas ? `[${stu.kelas}] ` : ""}
+                                            {stu.name} ({stu.nisn})
+                                          </option>
+                                        ))}
+                                    </select>
+                                  )}
+                                </td>
+                                <td className="p-2.5 text-center font-mono text-slate-600">
+                                  {row.rawScore}
+                                  {row.maxPossiblePoints > 0 ? `/${row.maxPossiblePoints}` : ""}
+                                </td>
+                                <td className="p-2.5 text-center">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={100}
+                                    value={row.selectedScore}
+                                    disabled={!row.matchedNisn}
+                                    onChange={(e) => handleScoreInputChange(row.key, e.target.value)}
+                                    className="w-16 h-7 text-center font-mono font-black text-slate-900 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:border-emerald-600 focus:bg-white disabled:opacity-50"
+                                  />
+                                </td>
+                                <td className="p-2.5 text-center">
+                                  {!row.matchedNisn ? (
+                                    <span className="inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                                      Pilih Siswa
+                                    </span>
+                                  ) : row.existingGradeValue !== null ? (
+                                    <span className="inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-100 text-sky-800">
+                                      Update (Lama: {row.existingGradeValue})
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                                      Nilai Baru
+                                    </span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))
+                          )}
                         </tbody>
                       </table>
                     </div>
