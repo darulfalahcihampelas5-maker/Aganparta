@@ -6707,13 +6707,15 @@ export default function DashboardTeacher() {
         "NIS",
         "Nama Lengkap Siswa",
         "Kelas",
+        "Status Kelengkapan",
         "Nilai Kehadiran",
         ...sortedEvaluations.map((e) => e.title),
         "Nilai Rapor"
       ];
 
-      const endColIndex = Math.max(7, headers.length);
+      const endColIndex = Math.max(8, headers.length);
       const namaSiswaColIndex = 3;
+      const statusKelengkapanColIndex = 5;
       const nilaiRaporColIndex = headers.length;
 
       // 1. Header Instansi: SMA NEGERI 1 CILILIN (Font: Times New Roman, Size: 16, Bold)
@@ -6794,10 +6796,11 @@ export default function DashboardTeacher() {
         };
       });
 
-      // Helper to check if student grades are complete (matches preview logic)
-      const isStudentGradesComplete = (stu: any) => {
-        if (sortedEvaluations.length === 0) return true;
+      // Helper to count missing applicable grades (matches preview logic)
+      const getStudentMissingGradesCount = (stu: any): number => {
+        if (sortedEvaluations.length === 0) return 0;
         const stuKey = String(stu.nisn || stu.nis || "").trim();
+        let missing = 0;
         for (const ev of sortedEvaluations) {
           const isApplicable =
             ev.type === "assignment"
@@ -6820,11 +6823,13 @@ export default function DashboardTeacher() {
                         : (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "" ? sub.nilai : ""))));
           const num = val !== undefined && val !== null && val !== "" ? Number(val) : "-";
           if (isApplicable && (num === "-" || isNaN(Number(num)))) {
-            return false;
+            missing++;
           }
         }
-        return true;
+        return missing;
       };
+
+      const isStudentGradesComplete = (stu: any) => getStudentMissingGradesCount(stu) === 0;
 
       // 5. Data Siswa
       const baseStudents = studentsList
@@ -6886,6 +6891,10 @@ export default function DashboardTeacher() {
           maxNameLength = fullName.length;
         }
 
+        const missingCount = getStudentMissingGradesCount(stu);
+        const statusKelengkapanLabel =
+          missingCount === 0 ? "Lengkap" : `Kurang ${missingCount} nilai`;
+
         const gradesCols = sortedEvaluations.map((ev) => {
           const fg = gradesLookupMap.get(`${stuKey}_${ev.id}`);
           const sub = submissionsLookupMap.get(`${stuKey}_${ev.id}`);
@@ -6914,6 +6923,7 @@ export default function DashboardTeacher() {
           stu.nisn || "-",
           fullName,
           studentKelasClean,
+          statusKelengkapanLabel,
           presenceScore,
           ...gradesCols,
           nilaiRapor,
@@ -6922,6 +6932,7 @@ export default function DashboardTeacher() {
         currentRow.eachCell({ includeEmpty: true }, (cell, colNumber) => {
           const isNilaiRapor = colNumber === nilaiRaporColIndex;
           const isNamaSiswa = colNumber === namaSiswaColIndex;
+          const isStatusKelengkapan = colNumber === statusKelengkapanColIndex;
           const isCellEmptyOrDash =
             cell.value === "-" ||
             cell.value === "" ||
@@ -6945,8 +6956,34 @@ export default function DashboardTeacher() {
 
           const fontSize = isNilaiRapor ? 16 : 12;
 
-          // Jika ada nilai yang kosong (-), tambahkan warna merah pada cell
-          if (isCellEmptyOrDash) {
+          if (isStatusKelengkapan) {
+            if (missingCount === 0) {
+              cell.fill = {
+                type: 'pattern',
+                pattern: 'solid',
+                fgColor: { argb: 'FFE6F4EA' }, // Soft green fill
+              };
+              cell.font = {
+                name: 'Times New Roman',
+                size: 12,
+                bold: true,
+                color: { argb: 'FF137333' }, // Teks hijau pekat
+              };
+            } else {
+              cell.fill = {
+                type: 'pattern',
+                pattern: 'solid',
+                fgColor: { argb: 'FFFFC7CE' }, // Soft red fill
+              };
+              cell.font = {
+                name: 'Times New Roman',
+                size: 12,
+                bold: true,
+                color: { argb: 'FF9C0006' }, // Teks merah pekat
+              };
+            }
+          } else if (isCellEmptyOrDash) {
+            // Jika ada nilai yang kosong (-), tambahkan warna merah pada cell
             cell.fill = {
               type: 'pattern',
               pattern: 'solid',
@@ -6974,6 +7011,7 @@ export default function DashboardTeacher() {
         { width: 16 },                       // NIS
         { width: Math.max(22, maxNameLength + 4) }, // Nama Lengkap Siswa (menyesuaikan lebar nama)
         { width: 12 },                       // Kelas
+        { width: 22 },                       // Status Kelengkapan
         { width: 16 },                       // Nilai Kehadiran
         ...sortedEvaluations.map(() => ({ width: 16 })),
         { width: 16 }                        // Nilai Rapor (Font 16)
