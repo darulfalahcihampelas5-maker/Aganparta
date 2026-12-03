@@ -2,6 +2,11 @@ import { SimulasiBKSettings } from "../components/teacher/SimulasiBKSettings";
 import { QuotaStatusWidget } from "../components/teacher/QuotaStatusWidget";
 import { DatabaseMaintenanceModal } from "../components/teacher/DatabaseMaintenanceModal";
 import { GoogleFormSyncModal } from "../components/teacher/GoogleFormSyncModal";
+import {
+  ExcelExportMode,
+  ExcelExportPreviewModal,
+  ExcelPreviewStudentRow,
+} from "../components/teacher/ExcelExportPreviewModal";
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "motion/react";
@@ -1409,6 +1414,13 @@ export default function DashboardTeacher() {
 
   const [isAddManualColumnOpen, setIsAddManualColumnOpen] = useState(false);
   const [isExcelExportModalOpen, setIsExcelExportModalOpen] = useState(false);
+  const [excelPreviewModal, setExcelPreviewModal] = useState<{
+    isOpen: boolean;
+    mode: ExcelExportMode;
+  }>({
+    isOpen: false,
+    mode: "incomplete",
+  });
   const [isDeleteColumnModalOpen, setIsDeleteColumnModalOpen] = useState(false);
   const [deletedColumnIds, setDeletedColumnIds] = useState<Set<string>>(() => {
     try {
@@ -6561,6 +6573,119 @@ export default function DashboardTeacher() {
     }
   };
 
+  const excelPreviewData = useMemo(() => {
+    const evaluations = rekapTableColumns.map((c) => ({
+      id: c.id,
+      title: c.title,
+      type: c.type as "assignment" | "exam",
+      rawDoc: c.rawDoc || c,
+    }));
+
+    const cleanClassName = (cls?: string) => {
+      if (!cls) return "";
+      return cls.replace(/^kelas\s*/i, "").trim();
+    };
+
+    const baseStudents = studentsList.filter(
+      (s) => !selectedClassFilter || isClassMatch(s.kelas, selectedClassFilter)
+    );
+
+    const allRows: ExcelPreviewStudentRow[] = baseStudents.map((stu) => {
+      const stuKey = String(stu.nisn || stu.nis || "").trim();
+      const { total, persentase } = getStudentAbsensiCounts(
+        stu,
+        absensiList,
+        selectedClassFilter || stu.kelas
+      );
+      const presenceScore = total > 0 ? persentase : 100;
+
+      let missingCount = 0;
+      let totalApplicable = 0;
+
+      const gradeValues = evaluations.map((ev) => {
+        const applicable =
+          ev.type === "assignment"
+            ? isAssignmentForClass(ev.rawDoc, stu.kelas)
+            : isExamForClass(ev.rawDoc, stu.kelas);
+
+        const fg = gradesLookupMap.get(`${stuKey}_${ev.id}`);
+        const sub = submissionsLookupMap.get(`${stuKey}_${ev.id}`);
+        const cellKey = `${ev.id}_${stu.nisn}`;
+        const isEdited = editedRekapGrades[cellKey] !== undefined;
+
+        const val = isEdited
+          ? editedRekapGrades[cellKey]
+          : sub?.nilai !== undefined &&
+            sub?.nilai !== null &&
+            sub?.nilai !== "" &&
+            sub?.status === "sudah dinilai"
+          ? sub.nilai
+          : fg?.nilai !== undefined && fg?.nilai !== null && fg?.nilai !== ""
+          ? fg.nilai
+          : fg?.score !== undefined && fg?.score !== null && fg?.score !== ""
+          ? fg.score
+          : sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== ""
+          ? sub.nilai
+          : "";
+
+        const hasNum = val !== undefined && val !== null && val !== "" && !isNaN(Number(val));
+        const numericVal: number | "-" = hasNum ? Number(val) : "-";
+
+        if (applicable) {
+          totalApplicable++;
+          if (numericVal === "-") {
+            missingCount++;
+          }
+        }
+
+        return {
+          evalId: ev.id,
+          title: ev.title,
+          value: numericVal,
+          applicable,
+        };
+      });
+
+      const rawNilaiRapor = calculateNilaiRapor(stu);
+      const nilaiRapor =
+        rawNilaiRapor !== undefined && rawNilaiRapor !== null && !isNaN(rawNilaiRapor)
+          ? rawNilaiRapor
+          : "-";
+
+      return {
+        nisn: stu.nisn || "-",
+        displayName: stu.displayName || stu.studentName || "-",
+        kelas: String(stu.kelas || "-"),
+        kelasClean: cleanClassName(stu.kelas || "-"),
+        presenceScore,
+        nilaiRapor,
+        gradeValues,
+        missingCount,
+        totalApplicable,
+        isComplete: missingCount === 0,
+      };
+    });
+
+    const completeCount = allRows.filter((r) => r.isComplete).length;
+    const incompleteCount = allRows.length - completeCount;
+
+    return {
+      evaluations: evaluations.map(({ id, title, type }) => ({ id, title, type })),
+      allRows,
+      completeCount,
+      incompleteCount,
+    };
+  }, [
+    rekapTableColumns,
+    studentsList,
+    selectedClassFilter,
+    absensiList,
+    gradesLookupMap,
+    submissionsLookupMap,
+    editedRekapGrades,
+    calculateNilaiRapor,
+  ]);
+
   const handleDownloadExcel = async (exportMode: 'all' | 'complete' | 'incomplete' = 'all') => {
     try {
       const ExcelJS = await import("exceljs");
@@ -6574,6 +6699,7 @@ export default function DashboardTeacher() {
         title: c.title,
         type: c.type,
         dueDate: c.date,
+        rawDoc: c.rawDoc || c,
       }));
 
       const headers = [
@@ -6668,11 +6794,16 @@ export default function DashboardTeacher() {
         };
       });
 
-      // Helper to check if student grades are complete
+      // Helper to check if student grades are complete (matches preview logic)
       const isStudentGradesComplete = (stu: any) => {
         if (sortedEvaluations.length === 0) return true;
         const stuKey = String(stu.nisn || stu.nis || "").trim();
         for (const ev of sortedEvaluations) {
+          const isApplicable =
+            ev.type === "assignment"
+              ? isAssignmentForClass(ev.rawDoc || ev, stu.kelas)
+              : isExamForClass(ev.rawDoc || ev, stu.kelas);
+
           const fg = gradesLookupMap.get(`${stuKey}_${ev.id}`);
           const sub = submissionsLookupMap.get(`${stuKey}_${ev.id}`);
           const cellKey = `${ev.id}_${stu.nisn}`;
@@ -6688,7 +6819,7 @@ export default function DashboardTeacher() {
                         ? fg.score
                         : (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "" ? sub.nilai : ""))));
           const num = val !== undefined && val !== null && val !== "" ? Number(val) : "-";
-          if (num === "-" || isNaN(Number(num))) {
+          if (isApplicable && (num === "-" || isNaN(Number(num)))) {
             return false;
           }
         }
@@ -17722,7 +17853,7 @@ export default function DashboardTeacher() {
                 </div>
                 <div>
                   <h3 className="text-lg font-black text-slate-900 dark:text-white">Pilih Opsi Ekspor Excel</h3>
-                  <p className="text-xs text-slate-500 font-medium">Pilih kategori data nilai siswa yang ingin diunduh</p>
+                  <p className="text-xs text-slate-500 font-medium">Pilih kategori data nilai siswa untuk dilihat atau diunduh</p>
                 </div>
               </div>
               <button
@@ -17734,58 +17865,87 @@ export default function DashboardTeacher() {
             </div>
 
             <div className="space-y-3 mb-6">
-              <button
-                onClick={() => {
-                  setIsExcelExportModalOpen(false);
-                  handleDownloadExcel("all");
-                }}
-                className="w-full text-left p-4 rounded-2xl border-2 border-slate-200 dark:border-slate-800 hover:border-[#85cc00] dark:hover:border-[#85cc00] hover:bg-[#85cc00]/5 transition-all flex items-center justify-between group cursor-pointer"
-              >
-                <div>
-                  <div className="text-sm font-black text-slate-900 dark:text-white group-hover:text-[#6eb000]">
-                    1. Menampilkan Semua Data
+              <div className="w-full p-4 rounded-2xl border-2 border-slate-200 dark:border-slate-800 hover:border-[#85cc00] dark:hover:border-[#85cc00] hover:bg-[#85cc00]/5 transition-all flex items-center justify-between gap-2 group">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsExcelExportModalOpen(false);
+                    handleDownloadExcel("all");
+                  }}
+                  className="text-left flex-1 cursor-pointer"
+                >
+                  <div className="text-sm font-black text-slate-900 dark:text-white group-hover:text-[#6eb000] flex items-center gap-2">
+                    <span>1. Menampilkan Semua Data</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-slate-100 text-slate-700">
+                      {excelPreviewData.allRows.length}
+                    </span>
                   </div>
                   <div className="text-xs text-slate-500 font-medium mt-0.5">
-                    Data nilai semua siswa (Urutkan kelas & nama)
+                    Langsung unduh Excel semua siswa (Urutkan kelas & nama)
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsExcelExportModalOpen(false);
+                    setExcelPreviewModal({ isOpen: true, mode: "all" });
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                  title="Lihat Preview Semua Data terlebih dahulu"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Preview</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setIsExcelExportModalOpen(false);
+                  setExcelPreviewModal({ isOpen: true, mode: "complete" });
+                }}
+                className="w-full text-left p-4 rounded-2xl border-2 border-slate-200 dark:border-slate-800 hover:border-emerald-500 dark:hover:border-emerald-500 hover:bg-emerald-50/50 transition-all flex items-center justify-between gap-2 group cursor-pointer"
+              >
+                <div>
+                  <div className="text-sm font-black text-slate-900 dark:text-white group-hover:text-emerald-700 flex items-center gap-2">
+                    <span>2. Nilai Sudah Lengkap</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-700">
+                      {excelPreviewData.completeCount}
+                    </span>
+                  </div>
+                  <div className="text-xs text-slate-500 font-medium mt-0.5">
+                    Lihat preview daftar nilai lengkap sebelum cetak ke Excel
                   </div>
                 </div>
-                <span className="text-slate-400 group-hover:text-[#6eb000] text-lg font-bold">➔</span>
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-emerald-50 text-emerald-700 text-[11px] font-bold shrink-0">
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Preview</span>
+                </span>
               </button>
 
               <button
+                type="button"
                 onClick={() => {
                   setIsExcelExportModalOpen(false);
-                  handleDownloadExcel("complete");
+                  setExcelPreviewModal({ isOpen: true, mode: "incomplete" });
                 }}
-                className="w-full text-left p-4 rounded-2xl border-2 border-slate-200 dark:border-slate-800 hover:border-emerald-500 dark:hover:border-emerald-500 hover:bg-emerald-50/50 transition-all flex items-center justify-between group cursor-pointer"
+                className="w-full text-left p-4 rounded-2xl border-2 border-slate-200 dark:border-slate-800 hover:border-rose-500 dark:hover:border-rose-500 hover:bg-rose-50/50 transition-all flex items-center justify-between gap-2 group cursor-pointer"
               >
                 <div>
-                  <div className="text-sm font-black text-slate-900 dark:text-white group-hover:text-emerald-700">
-                    2. Nilai Sudah Lengkap
+                  <div className="text-sm font-black text-slate-900 dark:text-white group-hover:text-rose-700 flex items-center gap-2">
+                    <span>3. Nilai Belum Lengkap</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-100 text-rose-700">
+                      {excelPreviewData.incompleteCount}
+                    </span>
                   </div>
                   <div className="text-xs text-slate-500 font-medium mt-0.5">
-                    Siswa dengan semua nilai lengkap (Urutkan A-Z Nama)
+                    Lihat preview nilai kosong/belum lengkap sebelum cetak ke Excel
                   </div>
                 </div>
-                <span className="text-slate-400 group-hover:text-emerald-600 text-lg font-bold">➔</span>
-              </button>
-
-              <button
-                onClick={() => {
-                  setIsExcelExportModalOpen(false);
-                  handleDownloadExcel("incomplete");
-                }}
-                className="w-full text-left p-4 rounded-2xl border-2 border-slate-200 dark:border-slate-800 hover:border-rose-500 dark:hover:border-rose-500 hover:bg-rose-50/50 transition-all flex items-center justify-between group cursor-pointer"
-              >
-                <div>
-                  <div className="text-sm font-black text-slate-900 dark:text-white group-hover:text-rose-700">
-                    3. Nilai Belum Lengkap
-                  </div>
-                  <div className="text-xs text-slate-500 font-medium mt-0.5">
-                    Siswa dengan nilai belum lengkap/kosong (Urutkan A-Z Nama)
-                  </div>
-                </div>
-                <span className="text-slate-400 group-hover:text-rose-600 text-lg font-bold">➔</span>
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-rose-50 text-rose-700 text-[11px] font-bold shrink-0">
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Preview</span>
+                </span>
               </button>
             </div>
 
@@ -17800,6 +17960,19 @@ export default function DashboardTeacher() {
           </div>
         </div>
       )}
+
+      <ExcelExportPreviewModal
+        isOpen={excelPreviewModal.isOpen}
+        onClose={() => setExcelPreviewModal((prev) => ({ ...prev, isOpen: false }))}
+        onBackToOptions={() => setIsExcelExportModalOpen(true)}
+        initialMode={excelPreviewModal.mode}
+        schoolName={String((userSettings as any)?.schoolName || "SMA Negeri 1 Cililin")}
+        subjectName={String(userSettings?.subjectName || "Informatika")}
+        selectedClassFilter={selectedClassFilter}
+        evaluations={excelPreviewData.evaluations}
+        allRows={excelPreviewData.allRows}
+        onConfirmDownload={handleDownloadExcel}
+      />
 
       {/* Assignment Preview Modal */}
       <AssignmentPreviewModal
