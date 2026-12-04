@@ -2224,12 +2224,12 @@ export async function dbSetDoc(docRef: any, data: any, options?: any): Promise<v
       } else if (collectionName === "exams") {
         const { error } = await supabase.from("exams").upsert({
           id: docId,
-          title: data.title,
-          subject: data.subject,
-          kelas_ref: data.kelasRef,
-          token: data.token,
-          duration: data.duration,
-          kkm: data.kkm,
+          title: data.title || "Ujian CBT",
+          subject: data.subject || "Informatika",
+          kelas_ref: data.kelasRef || data.kelas || "SEMUA_KELAS",
+          token: data.token || "MANUAL",
+          duration: data.duration ?? 3600,
+          kkm: data.kkm ?? 75,
           questions: data.questions || [],
           created_at: data.createdAt || new Date().toISOString()
         });
@@ -2358,56 +2358,82 @@ export async function dbDeleteDoc(docRef: any, collectionNameParam?: string, doc
   const docId = docIdParam || (pathSegments && pathSegments.length >= 2 ? pathSegments[1] : "");
 
   if (!collectionName || !docId) {
-    try {
-      await deleteDoc(docRef);
-    } catch (_) {}
+    if (!isFirebaseDisabled && !isFirebaseQuotaExhausted()) {
+      try {
+        await deleteDoc(docRef);
+      } catch (_) {}
+    }
     return;
   }
 
-  // 1. Delete from Supabase first (Primary Source)
-  if (isSupabaseConfigured && supabase) {
+  let supabaseDeleted = false;
+
+  // 1. Delete from Supabase first in parallel (Primary Source)
+  if (isSupabaseConfigured && supabase && !isSupabaseQuotaExhausted()) {
     try {
+      const tasks: PromiseLike<any>[] = [];
       if (collectionName === "final_grades") {
-        await supabase.from("final_grades").delete().eq("id", docId);
-        await supabase.from("final_grades").delete().eq("exam_id", docId);
+        tasks.push(
+          supabase.from("final_grades").delete().eq("id", docId),
+          supabase.from("final_grades").delete().eq("exam_id", docId)
+        );
       } else if (collectionName === "exams") {
-        await supabase.from("exams").delete().eq("id", docId);
-        await supabase.from("app_collections").delete().eq("id", `exams_${docId}`);
-        await supabase.from("app_collections").delete().eq("collection_name", "exams").eq("doc_id", docId);
+        tasks.push(
+          supabase.from("exams").delete().eq("id", docId),
+          supabase.from("app_collections").delete().eq("id", `exams_${docId}`),
+          supabase.from("app_collections").delete().eq("collection_name", "exams").eq("doc_id", docId)
+        );
       } else if (collectionName === "classes") {
         const id = `classes_${docId}`;
-        await supabase.from("app_collections").delete().eq("id", id);
-        await supabase.from("app_collections").delete().eq("collection_name", "classes").eq("doc_id", docId);
-        await supabase.from("app_collections").delete().eq("collection_name", "classes").filter("data->>name", "eq", docId);
+        tasks.push(
+          supabase.from("app_collections").delete().eq("id", id),
+          supabase.from("app_collections").delete().eq("collection_name", "classes").eq("doc_id", docId),
+          supabase.from("app_collections").delete().eq("collection_name", "classes").filter("data->>name", "eq", docId)
+        );
         if (extraParam && extraParam !== docId) {
-          await supabase.from("app_collections").delete().eq("id", `classes_${extraParam}`);
-          await supabase.from("app_collections").delete().eq("collection_name", "classes").eq("doc_id", extraParam);
-          await supabase.from("app_collections").delete().eq("collection_name", "classes").filter("data->>name", "eq", extraParam);
+          tasks.push(
+            supabase.from("app_collections").delete().eq("id", `classes_${extraParam}`),
+            supabase.from("app_collections").delete().eq("collection_name", "classes").eq("doc_id", extraParam),
+            supabase.from("app_collections").delete().eq("collection_name", "classes").filter("data->>name", "eq", extraParam)
+          );
         }
       } else {
         const id = `${collectionName}_${docId}`;
-        await supabase.from("app_collections").delete().eq("id", id);
-        await supabase.from("app_collections").delete().eq("collection_name", collectionName).eq("doc_id", docId);
+        tasks.push(
+          supabase.from("app_collections").delete().eq("id", id),
+          supabase.from("app_collections").delete().eq("collection_name", collectionName).eq("doc_id", docId)
+        );
       }
+      const results = await Promise.allSettled(tasks);
+      supabaseDeleted = results.some((r) => r.status === "fulfilled" && !r.value?.error);
     } catch (err: any) {
+      if (isSupabaseQuotaError(err)) setSupabaseQuotaExhausted(true);
       console.warn(`Supabase delete sync warning for ${collectionName}/${docId}:`, err?.message || err);
     }
   }
 
-  // 2. Fallback to Firestore (ignore quota exhaustion, treat as success if deleted from Supabase)
-  try {
-    await deleteDoc(docRef);
-  } catch (err: any) {
-    if (
-      err?.message?.includes("Quota") ||
-      err?.code === "resource-exhausted" ||
-      err?.code === "unavailable"
-    ) {
-      console.warn(`Firestore delete quota reached for ${collectionName}/${docId}. Successfully deleted from Supabase!`);
-    } else {
-      if (!isSupabaseConfigured) {
-        throw err;
+  // 2. Delete from Firestore (run in background when Supabase already deleted or quota exhausted)
+  if (!isFirebaseDisabled && !isFirebaseQuotaExhausted()) {
+    const fsTask = (async () => {
+      try {
+        await deleteDoc(docRef);
+      } catch (err: any) {
+        if (
+          err?.message?.includes("Quota") ||
+          err?.code === "resource-exhausted" ||
+          err?.code === "unavailable"
+        ) {
+          setFirebaseQuotaExhausted(true);
+          console.warn(`Firestore delete quota reached for ${collectionName}/${docId}. Deleted from Supabase.`);
+        } else if (!isSupabaseConfigured && !supabaseDeleted) {
+          throw err;
+        }
       }
+    })();
+    if (supabaseDeleted) {
+      void fsTask;
+    } else {
+      await fsTask;
     }
   }
 }

@@ -1449,7 +1449,7 @@ export default function DashboardTeacher() {
     } catch (_) {}
     return [];
   });
-  const saveDeletedBackup = async (backup: DeletedBackupItem) => {
+  const saveDeletedBackup = (backup: DeletedBackupItem) => {
     setDeletedBackups((prev) => {
       const next = [backup, ...prev.filter((b) => b.id !== backup.id || b.kelas !== backup.kelas)].slice(0, 20);
       try {
@@ -1457,16 +1457,16 @@ export default function DashboardTeacher() {
       } catch (_) {}
       return next;
     });
-    if (isSupabaseConfigured && supabase) {
-      try {
-        await supabase.from("app_collections").upsert({
+    if (isSupabaseConfigured && supabase && !isSupabaseQuotaExhausted()) {
+      void Promise.resolve(
+        supabase.from("app_collections").upsert({
           id: `deleted_backups_${backup.backupId}`,
           collection_name: "deleted_backups",
           doc_id: backup.backupId,
           data: backup,
           updated_at: new Date().toISOString(),
-        });
-      } catch (_) {}
+        })
+      ).catch(() => {});
     }
   };
   const handleRestoreBackup = async (backup: DeletedBackupItem) => {
@@ -3353,6 +3353,7 @@ export default function DashboardTeacher() {
             kelas: k,
             startDate: pubDate,
           })),
+          token: "MANUAL",
           startDate: pubDate,
           publishedAt: pubDate,
           createdAt: pubDate,
@@ -3367,11 +3368,18 @@ export default function DashboardTeacher() {
           teacherId: user?.uid || "mock-admin",
         };
 
-        await setDoc(doc(db, "exams", newExamId), newExamDoc);
-
         const updatedExams = [newExamDoc, ...examsList];
         setExamsList(updatedExams);
         setLocalCache("firas_cache_exams_v2", updatedExams);
+
+        const writePromise = setDoc(doc(db, "exams", newExamId), newExamDoc);
+        await Promise.race([
+          writePromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+        ]);
+        void writePromise.catch((e) =>
+          console.warn("Background CBT column sync warning:", e)
+        );
       } else {
         const newAssignmentId = `TGS-MANUAL-${Date.now()}`;
         const newDoc = {
@@ -3399,11 +3407,18 @@ export default function DashboardTeacher() {
           teacherId: user?.uid || "mock-admin",
         };
 
-        await setDoc(doc(db, "assignments", newAssignmentId), newDoc);
-
         const updatedAssignments = [newDoc, ...assignmentsList];
         setAssignmentsList(updatedAssignments);
         setLocalCache("firas_cache_assignments_v2", updatedAssignments);
+
+        const writePromise = setDoc(doc(db, "assignments", newAssignmentId), newDoc);
+        await Promise.race([
+          writePromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+        ]);
+        void writePromise.catch((e) =>
+          console.warn("Background Tugas column sync warning:", e)
+        );
       }
 
       setIsAddManualColumnOpen(false);
@@ -3475,6 +3490,14 @@ export default function DashboardTeacher() {
       scope === "class_only" ||
       (scope !== "all_classes" && isFilteredBySpecificClass && currentClasses.length > 1);
 
+    const chunkItems = <T,>(arr: T[], size: number): T[][] => {
+      const chunks: T[][] = [];
+      for (let i = 0; i < arr.length; i += size) {
+        chunks.push(arr.slice(i, i + size));
+      }
+      return chunks;
+    };
+
     if (shouldDeleteOnlyForClass && isFilteredBySpecificClass) {
       const remainingClasses = currentClasses.filter(
         (c) => !isClassMatch(c, currentClass)
@@ -3514,35 +3537,11 @@ export default function DashboardTeacher() {
               );
             }
 
-            const docRef = doc(db, colType === "exam" ? "exams" : "assignments", colId);
-            await dbSetDoc(docRef, updatedDocData, { merge: true });
-
-            // Purge final_grades and submissions for students of THIS class from Firestore and Supabase
             const studentsInClass = studentsList.filter((s) => isClassMatch(s.kelas, currentClass));
             const studentNisns = new Set(studentsInClass.map((s) => s.nisn).filter(Boolean));
+            const nisnArray = Array.from(studentNisns);
 
-            for (const nisn of studentNisns) {
-              try {
-                await dbDeleteDoc(doc(db, "final_grades", `${colId}_${nisn}`), "final_grades", `${colId}_${nisn}`);
-              } catch (_) {}
-              try {
-                await dbDeleteDoc(doc(db, "final_grades", `FG-${nisn}-${colId}`), "final_grades", `FG-${nisn}-${colId}`);
-              } catch (_) {}
-              try {
-                await dbDeleteDoc(doc(db, "submissions", `SUB-${nisn}-${colId}`), "submissions", `SUB-${nisn}-${colId}`);
-              } catch (_) {}
-            }
-
-            if (isSupabaseConfigured && supabase) {
-              try {
-                for (const nisn of studentNisns) {
-                  await supabase.from("final_grades").delete().eq("assignment_id", colId).eq("nisn", nisn);
-                  await supabase.from("final_grades").delete().eq("exam_id", colId).eq("nisn", nisn);
-                }
-              } catch (_) {}
-            }
-
-            // Update in-memory state
+            // 1. Update in-memory state & local caches IMMEDIATELY
             if (colType === "exam") {
               const updatedExams = examsList.map((e) =>
                 e.id === colId ? { ...e, ...updatedDocData } : e
@@ -3563,7 +3562,66 @@ export default function DashboardTeacher() {
             setFinalGradesList(updatedFinalGrades);
             setLocalCache("firas_cache_final_grades", updatedFinalGrades);
 
+            const updatedSubmissions = submissionsList.filter(
+              (s) => !(s.assignmentId === colId && studentNisns.has(s.nisn))
+            );
+            setSubmissionsList(updatedSubmissions);
+            setLocalCache("firas_cache_submissions", updatedSubmissions);
+
             setIsDeleteColumnModalOpen(false);
+
+            // 2. Run primary Supabase update + BULK parallel deletes (1 roundtrip instead of N*5 sequential)
+            const docRef = doc(db, colType === "exam" ? "exams" : "assignments", colId);
+            const primaryTasks: Promise<any>[] = [
+              dbSetDoc(docRef, updatedDocData, { merge: true }),
+            ];
+
+            if (isSupabaseConfigured && supabase && !isSupabaseQuotaExhausted() && nisnArray.length > 0) {
+              for (const nisnChunk of chunkItems(nisnArray, 100)) {
+                primaryTasks.push(
+                  Promise.resolve(supabase.from("final_grades").delete().eq("assignment_id", colId).in("nisn", nisnChunk)),
+                  Promise.resolve(supabase.from("final_grades").delete().eq("exam_id", colId).in("nisn", nisnChunk))
+                );
+                const appColIds = nisnChunk.flatMap((n) => [
+                  `final_grades_${colId}_${n}`,
+                  `final_grades_FG-${n}-${colId}`,
+                  `submissions_SUB-${n}-${colId}`,
+                ]);
+                for (const idChunk of chunkItems(appColIds, 150)) {
+                  primaryTasks.push(
+                    Promise.resolve(supabase.from("app_collections").delete().in("id", idChunk))
+                  );
+                }
+              }
+            }
+
+            const batchPromise = Promise.allSettled(primaryTasks);
+            await Promise.race([
+              batchPromise,
+              new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+            ]);
+
+            // 3. Background Firestore batch cleanup (never blocks UI)
+            if (!isFirebaseQuotaExhausted() && nisnArray.length > 0) {
+              void (async () => {
+                try {
+                  const refs = nisnArray.flatMap((nisn) => [
+                    doc(db, "final_grades", `${colId}_${nisn}`),
+                    doc(db, "final_grades", `FG-${nisn}-${colId}`),
+                    doc(db, "submissions", `SUB-${nisn}-${colId}`),
+                  ]);
+                  for (const refChunk of chunkItems(refs, 400)) {
+                    const batch = writeBatch(db);
+                    refChunk.forEach((r) => batch.delete(r));
+                    await batch.commit();
+                  }
+                } catch (err: any) {
+                  if (err?.message?.includes("Quota") || err?.code === "resource-exhausted") {
+                    setFirebaseQuotaExhausted(true);
+                  }
+                }
+              })();
+            }
 
             showAlert(
               "Berhasil Dihapus dari Kelas",
@@ -3592,12 +3650,16 @@ export default function DashboardTeacher() {
         warningText,
         async () => {
           try {
-            // 0. Snapshot backup before deletion so accidental deletes can be restored
+            // 0. Snapshot backup locally immediately (cloud backup runs non-blocking)
             const relatedGrades = finalGradesList.filter(
               (g) => g.assignmentId === colId || g.examId === colId || (g.id && g.id.includes(colId))
             );
+            const matchedSubs = submissionsList.filter(
+              (s) => s.assignmentId === colId || (s.id && s.id.includes(colId))
+            );
+
             if (existingItem || relatedGrades.length > 0) {
-              await saveDeletedBackup({
+              saveDeletedBackup({
                 backupId: `${colId}_${Date.now()}`,
                 id: colId,
                 title: colTitle,
@@ -3610,89 +3672,29 @@ export default function DashboardTeacher() {
               });
             }
 
-            // 1. Delete main assignment or exam document from Firestore AND Supabase
+            // 1. Update all in-memory state, caches & persistent deletedColumnIds IMMEDIATELY
             if (colType === "exam") {
-              await dbDeleteDoc(doc(db, "exams", colId), "exams", colId);
-              if (isSupabaseConfigured && supabase) {
-                try {
-                  await supabase.from("exams").delete().eq("id", colId);
-                  await supabase.from("app_collections").delete().eq("id", `exams_${colId}`);
-                  await supabase.from("app_collections").delete().eq("collection_name", "exams").eq("doc_id", colId);
-                } catch (_) {}
-              }
               const updatedExams = examsList.filter((e) => e.id !== colId);
               setExamsList(updatedExams);
               setLocalCache("firas_cache_exams_v2", updatedExams);
             } else {
-              await dbDeleteDoc(doc(db, "assignments", colId), "assignments", colId);
-              if (isSupabaseConfigured && supabase) {
-                try {
-                  await supabase.from("app_collections").delete().eq("id", `assignments_${colId}`);
-                  await supabase.from("app_collections").delete().eq("collection_name", "assignments").eq("doc_id", colId);
-                } catch (_) {}
-              }
               const updatedAssignments = assignmentsList.filter((a) => a.id !== colId);
               setAssignmentsList(updatedAssignments);
               setLocalCache("firas_cache_assignments_v2", updatedAssignments);
             }
 
-            // 2. Delete all related final_grades in Firestore and Supabase
-            try {
-              const fgAsgSnap = await getDocs(
-                query(collection(db, "final_grades"), where("assignmentId", "==", colId))
-              );
-              for (const d of fgAsgSnap.docs) {
-                await dbDeleteDoc(d.ref, "final_grades", d.id);
-              }
-              const fgExamSnap = await getDocs(
-                query(collection(db, "final_grades"), where("examId", "==", colId))
-              );
-              for (const d of fgExamSnap.docs) {
-                await dbDeleteDoc(d.ref, "final_grades", d.id);
-              }
-              const matchedGrades = finalGradesList.filter(
-                (g) => g.assignmentId === colId || g.examId === colId || (g.id && g.id.includes(colId))
-              );
-              for (const g of matchedGrades) {
-                try {
-                  await dbDeleteDoc(doc(db, "final_grades", g.id), "final_grades", g.id);
-                } catch (_) {}
-              }
-            } catch (errFg) {
-              console.warn("Error deleting related final_grades:", errFg);
-            }
+            const nextFinalGrades = finalGradesList.filter(
+              (g) => !(g.assignmentId === colId || g.examId === colId || (g.id && g.id.includes(colId)))
+            );
+            setFinalGradesList(nextFinalGrades);
+            setLocalCache("firas_cache_final_grades", nextFinalGrades);
 
-            // 3. Delete all related submissions in Firestore and Supabase
-            try {
-              const subSnap = await getDocs(
-                query(collection(db, "submissions"), where("assignmentId", "==", colId))
-              );
-              for (const d of subSnap.docs) {
-                await dbDeleteDoc(d.ref, "submissions", d.id);
-              }
-              const matchedSubs = submissionsList.filter(
-                (s) => s.assignmentId === colId || (s.id && s.id.includes(colId))
-              );
-              for (const s of matchedSubs) {
-                try {
-                  await dbDeleteDoc(doc(db, "submissions", s.id), "submissions", s.id);
-                } catch (_) {}
-              }
-            } catch (errSub) {
-              console.warn("Error deleting related submissions:", errSub);
-            }
+            const nextSubmissions = submissionsList.filter(
+              (s) => !(s.assignmentId === colId || (s.id && s.id.includes(colId)))
+            );
+            setSubmissionsList(nextSubmissions);
+            setLocalCache("firas_cache_submissions", nextSubmissions);
 
-            // 4. Delete from Supabase tables
-            if (isSupabaseConfigured && supabase) {
-              try {
-                await supabase.from("final_grades").delete().eq("assignment_id", colId);
-                await supabase.from("final_grades").delete().eq("exam_id", colId);
-                await supabase.from("app_collections").delete().eq("collection_name", "final_grades").filter("data->>assignmentId", "eq", colId);
-                await supabase.from("app_collections").delete().eq("collection_name", "submissions").filter("data->>assignmentId", "eq", colId);
-              } catch (_) {}
-            }
-
-            // 5. Add to persistent deletedColumnIds
             setDeletedColumnIds((prev) => {
               const next = new Set(prev);
               next.add(colId);
@@ -3702,9 +3704,84 @@ export default function DashboardTeacher() {
               return next;
             });
 
-            // 6. Force refresh teacher data
-            await fetchTeacherData(true);
             setIsDeleteColumnModalOpen(false);
+
+            // 2. Execute ONE parallel bulk delete batch against Supabase (no sequential loops, no full refetch)
+            const primaryDeletes: Promise<any>[] = [
+              dbDeleteDoc(doc(db, colType === "exam" ? "exams" : "assignments", colId), colType === "exam" ? "exams" : "assignments", colId),
+            ];
+
+            if (isSupabaseConfigured && supabase && !isSupabaseQuotaExhausted()) {
+              primaryDeletes.push(
+                Promise.resolve(supabase.from("final_grades").delete().eq("assignment_id", colId)),
+                Promise.resolve(supabase.from("final_grades").delete().eq("exam_id", colId)),
+                Promise.resolve(supabase.from("app_collections").delete().eq("collection_name", "final_grades").filter("data->>assignmentId", "eq", colId)),
+                Promise.resolve(supabase.from("app_collections").delete().eq("collection_name", "final_grades").filter("data->>examId", "eq", colId)),
+                Promise.resolve(supabase.from("app_collections").delete().eq("collection_name", "submissions").filter("data->>assignmentId", "eq", colId))
+              );
+
+              const knownGradeIds = Array.from(new Set(relatedGrades.map((g) => g.id).filter(Boolean)));
+              for (const idChunk of chunkItems(knownGradeIds, 150)) {
+                primaryDeletes.push(
+                  Promise.resolve(supabase.from("final_grades").delete().in("id", idChunk))
+                );
+              }
+
+              const knownAppIds = Array.from(
+                new Set([
+                  ...relatedGrades.filter((g) => g.id).map((g) => `final_grades_${g.id}`),
+                  ...matchedSubs.filter((s) => s.id).map((s) => `submissions_${s.id}`),
+                ])
+              );
+              for (const idChunk of chunkItems(knownAppIds, 150)) {
+                primaryDeletes.push(
+                  Promise.resolve(supabase.from("app_collections").delete().in("id", idChunk))
+                );
+              }
+            }
+
+            await Promise.race([
+              Promise.allSettled(primaryDeletes),
+              new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+            ]);
+
+            // 3. Firestore cleanup strictly in background via writeBatch (never blocks UI)
+            if (!isFirebaseQuotaExhausted()) {
+              void (async () => {
+                try {
+                  const [fgAsgSnap, fgExamSnap, subSnap] = await Promise.all([
+                    firestoreGetDocs(query(collection(db, "final_grades"), where("assignmentId", "==", colId))),
+                    firestoreGetDocs(query(collection(db, "final_grades"), where("examId", "==", colId))),
+                    firestoreGetDocs(query(collection(db, "submissions"), where("assignmentId", "==", colId))),
+                  ]);
+                  const refMap = new Map<string, any>();
+                  fgAsgSnap.docs.forEach((d) => refMap.set(d.ref.path, d.ref));
+                  fgExamSnap.docs.forEach((d) => refMap.set(d.ref.path, d.ref));
+                  subSnap.docs.forEach((d) => refMap.set(d.ref.path, d.ref));
+                  relatedGrades.forEach((g) => {
+                    if (g.id) {
+                      const r = doc(db, "final_grades", g.id);
+                      refMap.set(r.path, r);
+                    }
+                  });
+                  matchedSubs.forEach((s) => {
+                    if (s.id) {
+                      const r = doc(db, "submissions", s.id);
+                      refMap.set(r.path, r);
+                    }
+                  });
+                  for (const refChunk of chunkItems(Array.from(refMap.values()), 400)) {
+                    const batch = writeBatch(db);
+                    refChunk.forEach((r) => batch.delete(r));
+                    await batch.commit();
+                  }
+                } catch (err: any) {
+                  if (err?.message?.includes("Quota") || err?.code === "resource-exhausted") {
+                    setFirebaseQuotaExhausted(true);
+                  }
+                }
+              })();
+            }
 
             showAlert(
               "Berhasil Dihapus",
