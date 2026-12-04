@@ -27,7 +27,7 @@ import {
   onSnapshot,
 } from "firebase/firestore";
 import { dbGetDocs as getDocs, dbGetDoc as getDoc, dbSetDoc as setDoc, dbDeleteDoc as deleteDoc, isFirebaseQuotaExhausted, setFirebaseQuotaExhausted, isSupabaseQuotaExhausted, setSupabaseQuotaExhausted, checkAndClearQuotaOnRecovery, checkSupabaseHealth, SupabaseHealthInfo, getFinalGradesForExam, syncSubmissionsIncremental, subscribeToSubmissions } from "../lib/supabaseSync";
-import { OperationType, handleFirestoreError, getLocalCache, setLocalCache, getPersistentCache, getPersistentCacheEntry, clearTeacherCaches } from "../lib/firestoreUtils";
+import { OperationType, handleFirestoreError, getLocalCache, setLocalCache, getPersistentCache, getPersistentCacheEntry, removePersistentCache, clearTeacherCaches } from "../lib/firestoreUtils";
 import { googleSignIn, ensureGoogleWorkspaceToken, GOOGLE_FORMS_BODY_SCOPE } from "../lib/googleAuth";
 import { fetchWithRetry } from "../lib/fetchWithRetry";
 import {
@@ -2541,7 +2541,9 @@ export default function DashboardTeacher() {
           }
 
           const className = classVal.toString().trim();
-          const accessCodeStr = accessCodeVal ? accessCodeVal.toString().trim().split(".")[0] : "";
+          const accessCodeStr = accessCodeVal
+            ? accessCodeVal.toString().split(".")[0].replace(/[\s\u00A0\u200B-\u200D\uFEFF]+/g, "").toUpperCase()
+            : "";
 
           if (name && nisnStr && className) {
             await setDoc(
@@ -2563,6 +2565,11 @@ export default function DashboardTeacher() {
         } else {
           failedCount++;
         }
+      }
+
+      if (successCount > 0) {
+        await removePersistentCache("firas_cache_students");
+        void fetchTeacherData(true);
       }
 
       if (successCount === 0) {
@@ -4957,33 +4964,42 @@ export default function DashboardTeacher() {
   }) => {
     if (!editingStudent) return;
     const docId = editingStudent.id || editingStudent.nisn || updatedData.nisn;
+    const cleanName = updatedData.displayName.trim();
+    const cleanKelas = updatedData.kelas.trim();
+    const cleanNisn = updatedData.nisn.trim().replace(/\s+/g, "");
+    const cleanAccessCode = (updatedData.accessCode || "")
+      .replace(/[\s\u00A0\u200B-\u200D\uFEFF]+/g, "")
+      .toUpperCase();
     try {
       await setDoc(
         doc(db, "studentsByNisn", docId),
         {
-          displayName: updatedData.displayName,
-          kelas: updatedData.kelas,
-          nisn: updatedData.nisn,
-          accessCode: updatedData.accessCode || "",
+          displayName: cleanName,
+          kelas: cleanKelas,
+          nisn: cleanNisn,
+          accessCode: cleanAccessCode,
           updatedAt: new Date().toISOString(),
         },
         { merge: true },
       );
 
-      // Perbarui local state studentsList agar langsung terlihat
-      setStudentsList((prev) =>
-        prev.map((s) =>
-          (s.id === docId || s.nisn === editingStudent.nisn)
-            ? { ...s, ...updatedData }
-            : s
-        )
+      // Perbarui local state studentsList & persistent cache agar langsung terlihat
+      const updatedList = studentsList.map((s) =>
+        (s.id === docId || s.nisn === editingStudent.nisn)
+          ? {
+              ...s,
+              displayName: cleanName,
+              kelas: cleanKelas,
+              nisn: cleanNisn,
+              accessCode: cleanAccessCode,
+            }
+          : s
       );
-
-      // Invalidate cache
-      localStorage.removeItem("firas_cache_students");
+      setStudentsList(updatedList);
+      setLocalCache("firas_cache_students", updatedList);
 
       trackUsage(0, 1);
-      showAlert("Berhasil", `Data siswa ${updatedData.displayName} berhasil diperbarui.`, "alert");
+      showAlert("Berhasil", `Data siswa ${cleanName} berhasil diperbarui.`, "alert");
       setEditingStudent(null);
     } catch (error) {
       handleFirestoreError(
@@ -7598,22 +7614,33 @@ export default function DashboardTeacher() {
   };
 
   const handleSimpanSiswa = async () => {
-    if (!studentName || !studentNisn || !studentClass) {
+    const cleanName = studentName.trim();
+    const cleanNisn = studentNisn.trim().replace(/\s+/g, "");
+    const cleanClass = studentClass.trim();
+    const cleanAccessCode = studentAccessCode
+      .replace(/[\s\u00A0\u200B-\u200D\uFEFF]+/g, "")
+      .toUpperCase();
+
+    if (!cleanName || !cleanNisn || !cleanClass) {
       setSaveMessage({ text: "Mohon lengkapi semua data", type: "error" });
       return;
     }
 
-    // Validasi NISN (9 digits only for demo purposes)
-    if (!/^\d{9}$/.test(studentNisn)) {
+    // Validasi NIS / NISN (5-15 digit agar mendukung 9 maupun 10 digit NISN)
+    if (!/^\d{5,15}$/.test(cleanNisn)) {
       setSaveMessage({
-        text: "NIS harus terdiri dari 9 angka",
+        text: "NIS / NISN harus berupa angka (5–15 digit)",
         type: "error",
       });
       return;
     }
 
     // Check if student with NISN already exists
-    const studentExists = studentsList.some((s) => s.nisn === studentNisn);
+    const unpaddedTarget = cleanNisn.replace(/^0+/, "");
+    const studentExists = studentsList.some((s) => {
+      const sNisn = String(s.nisn || s.id || "").trim();
+      return sNisn === cleanNisn || (unpaddedTarget && sNisn.replace(/^0+/, "") === unpaddedTarget);
+    });
     if (studentExists) {
       setSaveMessage({
         text: "Maaf, NIS sudah digunakan oleh siswa lain.",
@@ -7626,21 +7653,26 @@ export default function DashboardTeacher() {
     setSaveMessage({ text: "", type: "" });
 
     try {
-      await setDoc(doc(db, "studentsByNisn", studentNisn), {
-        nisn: studentNisn,
-        displayName: studentName,
-        kelas: studentClass,
-        accessCode: studentAccessCode,
+      const newStudentDoc = {
+        id: cleanNisn,
+        nisn: cleanNisn,
+        displayName: cleanName,
+        kelas: cleanClass,
+        accessCode: cleanAccessCode,
         role: "student",
         createdAt: new Date().toISOString(),
-      });
+      };
+      await setDoc(doc(db, "studentsByNisn", cleanNisn), newStudentDoc);
+
+      const updatedStudents = [...studentsList, newStudentDoc];
+      setStudentsList(updatedStudents);
+      setLocalCache("firas_cache_students", updatedStudents);
+
       setSaveMessage({
         text: "Data siswa berhasil disimpan!",
         type: "success",
       });
       showAlert("Berhasil", "Daftar nama siswa berhasil ditambahkan.", "alert");
-      localStorage.removeItem("firas_cache_students");
-      fetchTeacherData(false);
 
       // Clear success message quickly
       setTimeout(() => {

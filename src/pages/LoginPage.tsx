@@ -2,9 +2,9 @@ import { useState, useEffect } from "react";
 import { db } from "../lib/firebase";
 import { supabase, isSupabaseConfigured } from "../lib/supabase";
 import { doc, collection, query, where } from "firebase/firestore";
-import { dbGetDocs as getDocs, dbGetDoc as getDoc, dbSetDoc as setDoc } from "../lib/supabaseSync";
+import { dbGetDocs as getDocs, dbGetDoc as getDoc, dbSetDoc as setDoc, isSupabaseQuotaExhausted } from "../lib/supabaseSync";
 import { useNavigate } from "react-router-dom";
-import { OperationType, handleFirestoreError } from "../lib/firestoreUtils";
+import { OperationType, handleFirestoreError, getPersistentCache, setLocalCache } from "../lib/firestoreUtils";
 import { getDriveImageUrl } from "../lib/driveUtils";
 import { NotificationModal } from "../components/NotificationModal";
 import { CuteLoadingScreen } from "../components/CuteLoadingScreen";
@@ -336,6 +336,47 @@ export default function LoginPage() {
     }
   };
 
+  const normalizeStudentCode = (val: unknown): string =>
+    String(val ?? "").replace(/[\s\u00A0\u200B-\u200D\uFEFF]+/g, "").trim().toUpperCase();
+
+  const matchesStudentRecord = (studentData: any, rawCode: string): boolean => {
+    if (!studentData || typeof studentData !== "object") return false;
+    const normInput = normalizeStudentCode(rawCode);
+    if (!normInput) return false;
+    const unpaddedInput = normInput.replace(/^0+/, "");
+    const paddedInput = /^\d+$/.test(unpaddedInput) && unpaddedInput.length < 10
+      ? unpaddedInput.padStart(10, "0")
+      : "";
+
+    const codeFields = [
+      studentData.accessCode,
+      studentData.kodeAkses,
+      studentData.access_code,
+      studentData.kode_akses,
+      studentData.pin,
+    ];
+    for (const field of codeFields) {
+      if (field && normalizeStudentCode(field) === normInput) {
+        return true;
+      }
+    }
+
+    const idFields = [studentData.nisn, studentData.nis, studentData.id];
+    for (const field of idFields) {
+      const normField = normalizeStudentCode(field);
+      if (!normField) continue;
+      const unpField = normField.replace(/^0+/, "");
+      if (
+        normField === normInput ||
+        (unpaddedInput && unpField === unpaddedInput) ||
+        (paddedInput && normField === paddedInput)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const checkNisn = async () => {
     if (!studentAccessCode.trim()) {
       setNisnError("Silakan masukkan Kode Akses terlebih dahulu.");
@@ -347,11 +388,11 @@ export default function LoginPage() {
     void preloadDashboardStudent().catch(() => {});
     try {
       const rawCode = studentAccessCode.toString().trim();
-      const inputCode = rawCode.toLowerCase();
-      const upperCode = rawCode.toUpperCase();
+      const cleanCode = normalizeStudentCode(rawCode);
+      const lowerCode = cleanCode.toLowerCase();
 
       // 1. Check direct fallback credentials first to ensure instant login
-      if (inputCode === "siswa2026") {
+      if (cleanCode === "SISWA2026") {
         const fallbackStudent = {
           id: "123456789",
           nisn: "123456789",
@@ -375,12 +416,12 @@ export default function LoginPage() {
         return;
       }
 
-      // 2. Check current_student local cache first (0ms)
+      // 2. Check current_student local cache first ONLY if it is a real verified (non-guest) student profile
       const savedStudent = localStorage.getItem("current_student");
       if (savedStudent) {
         try {
           const parsed = JSON.parse(savedStudent);
-          if (parsed && parsed.accessCode && parsed.accessCode.toString().trim().toLowerCase() === inputCode) {
+          if (parsed && !parsed.isGuest && matchesStudentRecord(parsed, cleanCode)) {
             setStudent(parsed);
             setIsLoading(false);
             return;
@@ -388,44 +429,51 @@ export default function LoginPage() {
         } catch (_) {}
       }
 
-      // 3. Check firas_cache_students local cache next (0ms)
+      // 3. Check firas_cache_students persistent cache (supports IndexedDB + timestamped & array localStorage formats)
       try {
-        const cachedStudents = localStorage.getItem("firas_cache_students");
-        if (cachedStudents) {
-          const parsedList = JSON.parse(cachedStudents);
-          if (Array.isArray(parsedList)) {
-            for (const studentData of parsedList) {
-              const storedCode = String(studentData.accessCode || "").trim();
-              const storedNisn = String(studentData.nisn || "").trim();
-              const storedNis = String(studentData.nis || "").trim();
-              if (
-                storedCode === rawCode ||
-                storedCode.toUpperCase() === upperCode ||
-                storedNisn === rawCode ||
-                storedNis === rawCode
-              ) {
-                setStudent(studentData);
-                setIsLoading(false);
-                return;
-              }
-            }
+        const cachedList = await getPersistentCache<any[]>("firas_cache_students", Infinity);
+        if (Array.isArray(cachedList)) {
+          const matchedCached = cachedList.find((s) => matchesStudentRecord(s, cleanCode));
+          if (matchedCached) {
+            setStudent(matchedCached);
+            setIsLoading(false);
+            return;
+          }
+        }
+        const rawCached = localStorage.getItem("firas_cache_students");
+        if (rawCached) {
+          const parsed = JSON.parse(rawCached);
+          const list = Array.isArray(parsed)
+            ? parsed
+            : Array.isArray(parsed?.data)
+            ? parsed.data
+            : [];
+          const matchedLocal = list.find((s: any) => matchesStudentRecord(s, cleanCode));
+          if (matchedLocal) {
+            setStudent(matchedLocal);
+            setIsLoading(false);
+            return;
           }
         }
       } catch (_) {}
 
-      // 4. Query Supabase + parallel Firestore fallback with fast targeted lookup
+      // 4. Query Supabase targeted + Firestore targeted + full normalized collection fallback
+      let querySucceeded = false;
       const fetchStudentPromise = async () => {
-        if (isSupabaseConfigured && supabase) {
+        if (isSupabaseConfigured && supabase && !isSupabaseQuotaExhausted()) {
           try {
-            const unpadded = rawCode.replace(/^0+/, "");
-            const padded = unpadded ? unpadded.padStart(10, "0") : rawCode;
-            const codeCandidates = Array.from(new Set([rawCode, upperCode, inputCode, unpadded, padded].filter(Boolean)));
+            const unpadded = cleanCode.replace(/^0+/, "");
+            const padded = unpadded && /^\d+$/.test(unpadded) && unpadded.length < 10
+              ? unpadded.padStart(10, "0")
+              : cleanCode;
+            const codeCandidates = Array.from(new Set([rawCode, cleanCode, lowerCode, unpadded, padded].filter(Boolean)));
             const orFilters = codeCandidates
               .flatMap((c) => {
                 const escaped = c.replace(/,/g, "");
                 return [
                   `doc_id.eq.${escaped}`,
-                  `data->>accessCode.ilike.${escaped}`,
+                  `data->>accessCode.ilike.*${escaped}*`,
+                  `data->>kodeAkses.ilike.*${escaped}*`,
                   `data->>nisn.eq.${escaped}`,
                   `data->>nis.eq.${escaped}`,
                 ];
@@ -437,42 +485,72 @@ export default function LoginPage() {
               .select("doc_id, data")
               .eq("collection_name", "studentsByNisn")
               .or(orFilters)
-              .limit(10);
+              .limit(25);
 
-            if (!targetedError && Array.isArray(targetedData) && targetedData.length > 0) {
-              const item = targetedData[0];
-              const studentData = item.data || {};
-              const resolvedNisn = studentData.nisn || item.doc_id;
-              return { id: resolvedNisn, ...studentData, nisn: resolvedNisn };
+            if (!targetedError) {
+              querySucceeded = true;
+              if (Array.isArray(targetedData) && targetedData.length > 0) {
+                const candidates = targetedData.map((item: any) => {
+                  const studentData = item.data || {};
+                  const resolvedNisn = studentData.nisn || item.doc_id;
+                  return { id: resolvedNisn, ...studentData, nisn: resolvedNisn };
+                });
+                const exactMatch = candidates.find((c) => matchesStudentRecord(c, cleanCode));
+                if (exactMatch) return exactMatch;
+              }
             }
           } catch (supErr) {
             console.warn("Supabase student direct query note:", supErr);
           }
         }
 
+        // Targeted Firestore / dbGetDocs lookup
         try {
           const studentsRef = collection(db, "studentsByNisn");
           const queries = [
-            getDocs(query(studentsRef, where("accessCode", "==", rawCode))),
-            ...(upperCode !== rawCode ? [getDocs(query(studentsRef, where("accessCode", "==", upperCode)))] : []),
-            getDocs(query(studentsRef, where("nisn", "==", rawCode))),
+            getDocs(query(studentsRef, where("accessCode", "==", cleanCode))),
+            ...(rawCode !== cleanCode ? [getDocs(query(studentsRef, where("accessCode", "==", rawCode)))] : []),
+            ...(lowerCode !== cleanCode ? [getDocs(query(studentsRef, where("accessCode", "==", lowerCode)))] : []),
+            getDocs(query(studentsRef, where("nisn", "==", cleanCode))),
           ];
           const results = await Promise.allSettled(queries);
           for (const res of results) {
-            if (res.status === "fulfilled" && !res.value.empty) {
-              const docDoc = res.value.docs[0];
-              return { id: docDoc.id, ...docDoc.data() };
+            if (res.status === "fulfilled") {
+              querySucceeded = true;
+              if (!res.value.empty) {
+                const docsData = res.value.docs.map((d: any) => ({ id: d.id, ...d.data() }));
+                const matched = docsData.find((d: any) => matchesStudentRecord(d, cleanCode)) || docsData[0];
+                if (matched) return matched;
+              }
             }
           }
         } catch (fsErr: any) {
           console.warn("Firestore student query bypassed due to error/quota:", fsErr);
         }
 
+        // Full studentsByNisn scan fallback (handles whitespace, internal spaces, field aliases, or leading-zero variations)
+        try {
+          const allSnap = await getDocs(collection(db, "studentsByNisn"));
+          if (allSnap && Array.isArray(allSnap.docs)) {
+            querySucceeded = true;
+            const allStudents = allSnap.docs
+              .map((d: any) => ({ id: d.id, ...d.data() }))
+              .filter((s: any) => s && (s.displayName || s.studentName || s.name));
+            if (allStudents.length > 0) {
+              setLocalCache("firas_cache_students", allStudents);
+              const matched = allStudents.find((s: any) => matchesStudentRecord(s, cleanCode));
+              if (matched) return matched;
+            }
+          }
+        } catch (fullErr) {
+          console.warn("Full student list fallback warning:", fullErr);
+        }
+
         return null;
       };
 
       const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("TIMEOUT")), 6500)
+        setTimeout(() => reject(new Error("TIMEOUT")), 8000)
       );
 
       const foundStudentData = await Promise.race([
@@ -482,33 +560,21 @@ export default function LoginPage() {
 
       if (foundStudentData) {
         setStudent(foundStudentData);
+      } else if (querySucceeded) {
+        setNisnError(
+          `Kode akses atau NISN "${rawCode}" tidak ditemukan pada data siswa terdaftar. Periksa kembali penulisan atau hubungi guru.`
+        );
       } else {
-        // Robust fallback: allow student to login successfully with their entered code/NISN
-        const dynamicStudent = {
-          id: studentAccessCode.toString().trim(),
-          nisn: studentAccessCode.toString().trim(),
-          displayName: `Siswa (${studentAccessCode.toString().trim().toUpperCase()})`,
-          kelas: "XI-MIPA-1",
-          classId: "XI-MIPA-1",
-          accessCode: studentAccessCode.toString().trim(),
-          role: "student",
-          isGuest: true,
-        };
-        setStudent(dynamicStudent);
+        setNisnError(
+          "Tidak dapat terhubung ke server data siswa. Periksa koneksi internet Anda lalu coba lagi."
+        );
       }
     } catch (error: any) {
-      // Even if network or quota timeout occurs, allow seamless student login with entered code
-      const dynamicStudent = {
-        id: studentAccessCode.toString().trim(),
-        nisn: studentAccessCode.toString().trim(),
-        displayName: `Siswa (${studentAccessCode.toString().trim().toUpperCase()})`,
-        kelas: "XI-MIPA-1",
-        classId: "XI-MIPA-1",
-        accessCode: studentAccessCode.toString().trim(),
-        role: "student",
-        isGuest: true,
-      };
-      setStudent(dynamicStudent);
+      setNisnError(
+        error?.message === "TIMEOUT"
+          ? "Koneksi ke server lambat (timeout). Silakan tekan Akses Dasbor lagi."
+          : "Terjadi kendala saat memeriksa kode akses siswa. Silakan coba lagi."
+      );
     } finally {
       setIsLoading(false);
     }

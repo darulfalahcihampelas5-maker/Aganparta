@@ -17,7 +17,7 @@ import { uploadFileToDrive, uploadFileToDriveWithToken } from "../lib/driveUploa
 import { fetchWithRetry } from "../lib/fetchWithRetry";
 import { Toast } from "../components/Toast";
 import { CuteLoadingScreen, SipinterAvatar } from "../components/CuteLoadingScreen";
-import { getLocalCache, setLocalCache, clearStudentCaches } from "../lib/firestoreUtils";
+import { getLocalCache, setLocalCache, getPersistentCache, clearStudentCaches } from "../lib/firestoreUtils";
 import { getDisplayCallName } from "../lib/nameUtils";
 import { saveFinalGrade, getExams } from "../lib/supabaseSync";
 import { supabase, isSupabaseConfigured } from "../lib/supabase";
@@ -740,23 +740,52 @@ export default function DashboardStudent() {
     if (!student?.isGuest) return;
     const rawCode = String(student.accessCode || student.nisn || student.id || "").trim();
     if (!rawCode) return;
-    const upperCode = rawCode.toUpperCase();
+    const norm = (v: unknown) => String(v ?? "").replace(/[\s\u00A0\u200B-\u200D\uFEFF]+/g, "").trim().toUpperCase();
+    const normCode = norm(rawCode);
+    const matchesStu = (sd: any, docId?: string) => {
+      if (!sd || typeof sd !== "object") return false;
+      return (
+        norm(sd.accessCode) === normCode ||
+        norm(sd.kodeAkses) === normCode ||
+        norm(sd.nisn) === normCode ||
+        norm(sd.nis) === normCode ||
+        norm(docId) === normCode
+      );
+    };
     let cancelled = false;
 
     (async () => {
       try {
+        const cached = await getPersistentCache<any[]>("firas_cache_students", Infinity);
+        if (Array.isArray(cached)) {
+          const hit = cached.find((s) => matchesStu(s, s?.id));
+          if (hit && !cancelled) {
+            const recovered = { ...hit, id: String(hit.nisn || hit.id || ""), isGuest: false };
+            setStudent(recovered);
+            try {
+              localStorage.setItem("current_student", JSON.stringify(recovered));
+            } catch (_) {}
+            return;
+          }
+        }
+
+        const upperCode = normCode;
         const qCode = query(collection(db, "studentsByNisn"), where("accessCode", "in", [rawCode, upperCode]));
         let snap = await getDocs(qCode).catch(() => null);
         if (!snap || snap.empty) {
           const qNisn = query(collection(db, "studentsByNisn"), where("nisn", "==", rawCode));
           snap = await getDocs(qNisn).catch(() => null);
         }
+        if (!snap || snap.empty) {
+          snap = await getDocs(collection(db, "studentsByNisn")).catch(() => null);
+        }
         if (cancelled || !snap || snap.empty) return;
-        const d = snap.docs[0];
-        const sd = d.data();
-        const sNisn = String(sd?.nisn || d.id || "").trim();
-        const matched = { id: sNisn || d.id, ...sd, nisn: sNisn || d.id, isGuest: false };
-        if (matched && !cancelled) {
+        const matchedDoc = snap.docs.find((docSnap: any) => matchesStu(docSnap.data(), docSnap.id));
+        if (!matchedDoc) return;
+        const sd = matchedDoc.data();
+        const sNisn = String(sd?.nisn || matchedDoc.id || "").trim();
+        const matched = { id: sNisn || matchedDoc.id, ...sd, nisn: sNisn || matchedDoc.id, isGuest: false };
+        if (!cancelled) {
           setStudent(matched);
           try {
             localStorage.setItem("current_student", JSON.stringify(matched));
