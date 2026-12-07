@@ -22,6 +22,12 @@ import { getDisplayCallName } from "../lib/nameUtils";
 import { saveFinalGrade, getExams } from "../lib/supabaseSync";
 import { supabase, isSupabaseConfigured } from "../lib/supabase";
 import { stripBabAndLingkupFromKisiTitle } from "../lib/examKisiKisiPdf";
+import {
+  SubmissionDeadlineConfig,
+  DEADLINE_EXPIRED_MESSAGE,
+  normalizeDeadlineConfig,
+} from "../lib/deadlineUtils";
+import { DeadlineCountdownWidget } from "../components/DeadlineCountdownWidget";
 
 export function handleOpenFileLink(rawUrl: string, e?: React.MouseEvent) {
   if (e) {
@@ -811,10 +817,10 @@ export default function DashboardStudent() {
   }, []);
 
   useEffect(() => {
-    // Add a small delay to ensure everything is ready and prevent "muter-muter" feeling
+    // Tampilkan splash singkat (150ms) agar langsung terasa ringan
     const timer = setTimeout(() => {
       setIsLoadingInitialData(false);
-    }, 500);
+    }, 150);
     return () => clearTimeout(timer);
   }, []);
 
@@ -1737,6 +1743,102 @@ export default function DashboardStudent() {
     };
   }, [activeMenu]);
 
+  // Semester Submission & Exam Countdown Deadline
+  const [submissionDeadline, setSubmissionDeadline] = useState<SubmissionDeadlineConfig | null>(() => {
+    try {
+      const cached = getLocalCache<any>("firas_cache_submission_deadline", 24 * 60 * 60 * 1000);
+      return normalizeDeadlineConfig(cached);
+    } catch (_) {
+      return null;
+    }
+  });
+  const [isDeadlineExpiredState, setIsDeadlineExpiredState] = useState<boolean>(() => {
+    const ts = Number(submissionDeadline?.deadlineTimestamp || 0);
+    return Boolean(submissionDeadline?.enabled && ts > 0 && Date.now() >= ts);
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    const fetchDeadline = async () => {
+      try {
+        const snap = await getDoc(doc(db, "config", "submission_deadline"));
+        if (!cancelled && snap && snap.exists()) {
+          const norm = normalizeDeadlineConfig(snap.data());
+          setSubmissionDeadline(norm);
+          setLocalCache("firas_cache_submission_deadline", norm);
+          return;
+        }
+      } catch (_) {}
+      try {
+        const profSnap = await getDoc(doc(db, "config", "teacher_profile"));
+        if (!cancelled && profSnap && profSnap.exists() && profSnap.data()?.submissionDeadline) {
+          const norm = normalizeDeadlineConfig(profSnap.data().submissionDeadline);
+          setSubmissionDeadline(norm);
+          setLocalCache("firas_cache_submission_deadline", norm);
+        }
+      } catch (_) {}
+    };
+
+    void fetchDeadline();
+    const handleFocus = () => void fetchDeadline();
+    window.addEventListener("focus", handleFocus);
+
+    let unsubDeadline = () => {};
+    if (!isFirebaseQuotaExhausted()) {
+      try {
+        unsubDeadline = onSnapshot(
+          doc(db, "config", "submission_deadline"),
+          (snap) => {
+            if (!cancelled && snap.exists()) {
+              const norm = normalizeDeadlineConfig(snap.data());
+              setSubmissionDeadline(norm);
+              setLocalCache("firas_cache_submission_deadline", norm);
+            }
+          },
+          () => {}
+        );
+      } catch (_) {}
+    }
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", handleFocus);
+      unsubDeadline();
+    };
+  }, [activeMenu]);
+
+  const isDeadlineActive = Boolean(
+    submissionDeadline?.enabled && Number(submissionDeadline?.deadlineTimestamp) > 0
+  );
+
+  useEffect(() => {
+    const ts = Number(submissionDeadline?.deadlineTimestamp || 0);
+    if (!isDeadlineActive || !ts) {
+      setIsDeadlineExpiredState(false);
+      return;
+    }
+    const remaining = ts - Date.now();
+    if (remaining <= 0) {
+      setIsDeadlineExpiredState(true);
+      return;
+    }
+    setIsDeadlineExpiredState(false);
+    // Only schedule a single exact timeout (capped at max 32-bit timer ~24.8 days) instead of a 1s interval
+    if (remaining <= 2147483647) {
+      const expireTimer = window.setTimeout(() => {
+        setIsDeadlineExpiredState(true);
+      }, remaining + 50);
+      return () => window.clearTimeout(expireTimer);
+    }
+  }, [isDeadlineActive, submissionDeadline?.deadlineTimestamp]);
+
+  const isDeadlinePassed = Boolean(isDeadlineActive && isDeadlineExpiredState);
+
+  const checkIsDeadlinePassedNow = (): boolean => {
+    if (!submissionDeadline?.enabled || !submissionDeadline?.deadlineTimestamp) return false;
+    return Date.now() >= submissionDeadline.deadlineTimestamp;
+  };
+
   // Announcement interaction
   const [viewedAnnouncement, setViewedAnnouncement] = useState<any>(null);
   const announcementContentRef = useRef<HTMLDivElement>(null);
@@ -2487,6 +2589,10 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
 
   const handleStartExam = (exam: any, allowRestart = false) => {
     if (!exam?.id) return;
+    if (checkIsDeadlinePassedNow()) {
+      showAlert("Batas Waktu Berakhir", DEADLINE_EXPIRED_MESSAGE, "danger");
+      return;
+    }
     if (!allowRestart && isExamAlreadyCompleted(exam.id)) {
       showAlert("Ujian Sudah Selesai", "Anda sudah menyelesaikan ujian ini sebelumnya dan nilai sudah tercatat.", "alert");
       return;
@@ -2569,6 +2675,10 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
   };
 
   const handleAttemptStartExam = (exam: any, allowRestart = false) => {
+    if (checkIsDeadlinePassedNow()) {
+      showAlert("Batas Waktu Berakhir", DEADLINE_EXPIRED_MESSAGE, "danger");
+      return;
+    }
     if (!allowRestart && isExamAlreadyCompleted(exam?.id)) {
       showAlert("Ujian Sudah Selesai", "Anda sudah menyelesaikan ujian ini dan tidak dapat memulainya ulang kecuali di-reset oleh Guru.", "alert");
       return;
@@ -2584,6 +2694,11 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
 
   const handleVerifyExamToken = () => {
     if (!selectedExamForToken) return;
+    if (checkIsDeadlinePassedNow()) {
+      setSelectedExamForToken(null);
+      showAlert("Batas Waktu Berakhir", DEADLINE_EXPIRED_MESSAGE, "danger");
+      return;
+    }
     if (isExamAlreadyCompleted(selectedExamForToken?.id)) {
       setSelectedExamForToken(null);
       showAlert("Ujian Sudah Selesai", "Ujian ini sudah berstatus selesai.", "alert");
@@ -5811,6 +5926,14 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
   };
 
   const handleUploadSubmit = async () => {
+    if (checkIsDeadlinePassedNow()) {
+      setUploadMessage({
+        text: DEADLINE_EXPIRED_MESSAGE,
+        type: "error",
+      });
+      showAlert("Batas Waktu Berakhir", DEADLINE_EXPIRED_MESSAGE, "danger");
+      return;
+    }
     if (!selectedFile || !selectedTugas) {
       setUploadMessage({
         text: "Silakan pilih file gambar terlebih dahulu.",
@@ -6461,6 +6584,15 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                   {/* STUDENT PROFILE SECTION (Soft Background Matching Page Background) */}
                   <div className="w-full bg-gradient-to-b from-white via-slate-50/70 to-slate-50 pt-6 pb-6 px-4 sm:px-6">
                     <div className="max-w-md mx-auto flex flex-col items-center justify-center text-center">
+                      {/* Hitung Mundur Deadline Tugas & Ujian di Atas Foto Profil (Isolated Component) */}
+                      {isDeadlineActive && (
+                        <DeadlineCountdownWidget
+                          variant="student-hero"
+                          config={submissionDeadline}
+                          onExpire={() => setIsDeadlineExpiredState(true)}
+                        />
+                      )}
+
                       {/* Photo Container - Square (Kotak) with rounded corners */}
                       <div className="relative group">
                         <button
@@ -7265,6 +7397,23 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                     })}
                   </div>
 
+                  {/* Kotak Pesan Jika Deadline Tugas & Ujian Sudah Habis */}
+                  {isDeadlinePassed && (
+                    <div className="p-4 sm:p-5 rounded-2xl bg-rose-50 border-2 border-rose-300 shadow-sm flex items-start gap-3.5">
+                      <div className="w-10 h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+                        <LockIcon className="w-5 h-5" />
+                      </div>
+                      <div className="space-y-1">
+                        <h4 className="text-xs sm:text-sm font-black uppercase tracking-wider text-rose-900">
+                          Pengumpulan Tugas Ditutup
+                        </h4>
+                        <p className="text-xs sm:text-sm font-bold text-rose-800 leading-relaxed">
+                          {DEADLINE_EXPIRED_MESSAGE}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
                   {/* INDIVIDUAL WIDE COLOR-CODED TASK FRAMES (No Outer Container Frame) */}
                   <div className="space-y-4 pt-2">
                     <div className="flex items-center justify-between mb-2">
@@ -7461,20 +7610,46 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                                 {isRejected ? (
                                   <button
                                     type="button"
-                                    onClick={() => { setSelectedTugas(task); setSelectedFile(""); setIsUploadModalOpen(true); }}
-                                    className="w-full px-4 py-2.5 bg-rose-600 text-white font-black uppercase tracking-wider text-[10px] rounded-xl transition-all hover:bg-rose-700 active:scale-95 cursor-pointer flex items-center justify-center gap-2 shadow-md shadow-rose-200"
+                                    disabled={isDeadlinePassed}
+                                    onClick={() => {
+                                      if (checkIsDeadlinePassedNow()) {
+                                        showAlert("Batas Waktu Berakhir", DEADLINE_EXPIRED_MESSAGE, "danger");
+                                        return;
+                                      }
+                                      setSelectedTugas(task);
+                                      setSelectedFile("");
+                                      setIsUploadModalOpen(true);
+                                    }}
+                                    className={`w-full px-4 py-2.5 font-black uppercase tracking-wider text-[10px] rounded-xl transition-all flex items-center justify-center gap-2 ${
+                                      isDeadlinePassed
+                                        ? "bg-slate-200 text-slate-400 cursor-not-allowed border border-slate-300"
+                                        : "bg-rose-600 text-white hover:bg-rose-700 active:scale-95 cursor-pointer shadow-md shadow-rose-200"
+                                    }`}
                                   >
-                                    <RefreshCw className="w-4 h-4" />
-                                    <span>Kirim Ulang</span>
+                                    {isDeadlinePassed ? <LockIcon className="w-4 h-4" /> : <RefreshCw className="w-4 h-4" />}
+                                    <span>{isDeadlinePassed ? "Ditutup" : "Kirim Ulang"}</span>
                                   </button>
                                 ) : !isSubmitted ? (
                                   <button
                                     type="button"
-                                    onClick={() => { setSelectedTugas(task); setSelectedFile(""); setIsUploadModalOpen(true); }}
-                                    className="w-full px-4 py-2.5 bg-slate-900 text-white font-black uppercase tracking-wider text-[10px] rounded-xl transition-all hover:bg-emerald-600 active:scale-95 cursor-pointer flex items-center justify-center gap-2 shadow-md shadow-slate-200"
+                                    disabled={isDeadlinePassed}
+                                    onClick={() => {
+                                      if (checkIsDeadlinePassedNow()) {
+                                        showAlert("Batas Waktu Berakhir", DEADLINE_EXPIRED_MESSAGE, "danger");
+                                        return;
+                                      }
+                                      setSelectedTugas(task);
+                                      setSelectedFile("");
+                                      setIsUploadModalOpen(true);
+                                    }}
+                                    className={`w-full px-4 py-2.5 font-black uppercase tracking-wider text-[10px] rounded-xl transition-all flex items-center justify-center gap-2 ${
+                                      isDeadlinePassed
+                                        ? "bg-slate-200 text-slate-400 cursor-not-allowed border border-slate-300"
+                                        : "bg-slate-900 text-white hover:bg-emerald-600 active:scale-95 cursor-pointer shadow-md shadow-slate-200"
+                                    }`}
                                   >
-                                    <Upload className="w-4 h-4" />
-                                    <span>Kumpulkan</span>
+                                    {isDeadlinePassed ? <LockIcon className="w-4 h-4" /> : <Upload className="w-4 h-4" />}
+                                    <span>{isDeadlinePassed ? "Ditutup" : "Kumpulkan"}</span>
                                   </button>
                                 ) : null}
                               </div>
@@ -7983,7 +8158,7 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
 
                     {/* Stats Summary Card */}
                     <div className="md:col-span-2 bg-white p-8 rounded-[2.5rem] border border-slate-200 shadow-sm overflow-hidden flex flex-col justify-center relative group">
-                       <div className="absolute -right-8 -top-8 w-40 h-40 bg-blue-500/5 rounded-full blur-3xl group-hover:bg-blue-500/10 transition-colors"></div>
+                       <div className="absolute -right-8 -top-8 w-40 h-40 bg-blue-500/5 rounded-full group-hover:bg-blue-500/10 transition-colors pointer-events-none"></div>
                        <div className="flex items-center gap-6 mb-8 relative z-10">
                           <div className="w-16 h-16 rounded-[1.75rem] bg-gradient-to-br from-blue-500 to-indigo-600 text-white flex items-center justify-center shadow-[0_10px_25px_-5px_rgba(37,99,235,0.4)]">
                              <Calendar className="w-8 h-8" />
@@ -8661,6 +8836,22 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                     </div>
                   </div>
 
+                  {isDeadlinePassed && (
+                    <div className="p-4 sm:p-5 rounded-2xl bg-rose-50 border-2 border-rose-300 shadow-sm flex items-start gap-3.5">
+                      <div className="w-10 h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+                        <LockIcon className="w-5 h-5" />
+                      </div>
+                      <div className="space-y-1">
+                        <h4 className="text-xs sm:text-sm font-black uppercase tracking-wider text-rose-900">
+                          Pengerjaan Ujian Ditutup
+                        </h4>
+                        <p className="text-xs sm:text-sm font-bold text-rose-800 leading-relaxed">
+                          {DEADLINE_EXPIRED_MESSAGE}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="w-full space-y-6">
                       <div className="bg-white rounded-[2.5rem] border border-slate-200 shadow-xl overflow-hidden min-h-[500px]">
                         <div className="p-6 sm:p-8 border-b border-slate-100 flex items-center justify-between bg-slate-50/30">
@@ -8747,6 +8938,11 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                                         {isFinished ? (
                                           <button disabled className="w-full py-3 bg-slate-100 text-slate-400 font-black uppercase tracking-widest text-[10px] rounded-xl cursor-not-allowed border border-slate-200">
                                             Ujian Selesai
+                                          </button>
+                                        ) : isDeadlinePassed ? (
+                                          <button disabled className="w-full py-3 bg-slate-200 text-slate-400 font-black uppercase tracking-widest text-[10px] rounded-xl cursor-not-allowed border border-slate-300 inline-flex items-center justify-center gap-1.5">
+                                            <LockIcon className="w-3.5 h-3.5" />
+                                            <span>Ditutup (Waktu Habis)</span>
                                           </button>
                                         ) : (
                                           <button 
@@ -8851,6 +9047,11 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                                             {isFinished ? (
                                               <button disabled className="px-4 py-2 bg-slate-100 text-slate-400 font-bold uppercase tracking-widest text-[10px] rounded-lg cursor-not-allowed">
                                                 Selesai
+                                              </button>
+                                            ) : isDeadlinePassed ? (
+                                              <button disabled className="px-4 py-2 bg-slate-200 text-slate-400 font-bold uppercase tracking-widest text-[10px] rounded-lg cursor-not-allowed border border-slate-300 inline-flex items-center gap-1.5">
+                                                <LockIcon className="w-3.5 h-3.5" />
+                                                <span>Ditutup</span>
                                               </button>
                                             ) : (
                                               <button 
@@ -9843,8 +10044,16 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
 
               <button
                 type="button"
-                disabled={isUploading || !selectedFile || !selectedFile.trim()}
+                disabled={isUploading || !selectedFile || !selectedFile.trim() || isDeadlinePassed}
                 onClick={async () => {
+                  if (checkIsDeadlinePassedNow()) {
+                    setUploadMessage({
+                      text: DEADLINE_EXPIRED_MESSAGE,
+                      type: "error",
+                    });
+                    showAlert("Batas Waktu Berakhir", DEADLINE_EXPIRED_MESSAGE, "danger");
+                    return;
+                  }
                   if (!selectedFile || !selectedFile.trim()) {
                     setUploadMessage({
                       text: "Harap masukkan tautan Google Drive tugas Anda terlebih dahulu.",
@@ -10522,7 +10731,12 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                 {!viewingTugas.submission?.nilai && (
                   <button
                     type="button"
+                    disabled={isDeadlinePassed}
                     onClick={() => {
+                      if (checkIsDeadlinePassedNow()) {
+                        showAlert("Batas Waktu Berakhir", DEADLINE_EXPIRED_MESSAGE, "danger");
+                        return;
+                      }
                       const task = viewingTugas;
                       setViewingTugas(null);
                       setSelectedTugas(task);
@@ -10533,9 +10747,13 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                       }
                       setIsUploadModalOpen(true);
                     }}
-                    className="h-12 rounded-2xl px-6 bg-blue-600 hover:bg-sky-600 text-white font-extrabold text-xs uppercase tracking-widest shadow-lg shadow-blue-500/20 active:scale-95 transition-all text-center flex items-center justify-center cursor-pointer border border-transparent"
+                    className={`h-12 rounded-2xl px-6 font-extrabold text-xs uppercase tracking-widest transition-all text-center flex items-center justify-center border ${
+                      isDeadlinePassed
+                        ? "bg-slate-200 text-slate-400 border-slate-300 cursor-not-allowed"
+                        : "bg-blue-600 hover:bg-sky-600 text-white shadow-lg shadow-blue-500/20 active:scale-95 cursor-pointer border-transparent"
+                    }`}
                   >
-                    {viewingTugas.submission ? "Kumpulkan Ulang" : "Kumpulkan"}
+                    {isDeadlinePassed ? "Ditutup" : viewingTugas.submission ? "Kumpulkan Ulang" : "Kumpulkan"}
                   </button>
                 )}
               </div>
@@ -10874,10 +11092,15 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                 </button>
                 <button
                   type="button"
+                  disabled={isDeadlinePassed}
                   onClick={handleVerifyExamToken}
-                  className="h-11 sm:h-12 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs sm:text-sm rounded-xl shadow-md shadow-blue-600/20 active:scale-95 transition-all text-center flex items-center justify-center cursor-pointer border border-transparent"
+                  className={`h-11 sm:h-12 font-bold text-xs sm:text-sm rounded-xl transition-all text-center flex items-center justify-center border ${
+                    isDeadlinePassed
+                      ? "bg-slate-200 text-slate-400 border-slate-300 cursor-not-allowed"
+                      : "bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-600/20 active:scale-95 cursor-pointer border-transparent"
+                  }`}
                 >
-                  Mulai Ujian
+                  {isDeadlinePassed ? "Ditutup" : "Mulai Ujian"}
                 </button>
               </div>
             </div>
@@ -12169,17 +12392,26 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
 
                                     <div className="pt-0.5">
                                       <button
+                                        disabled={isDeadlinePassed}
                                         onClick={() => {
+                                          if (checkIsDeadlinePassedNow()) {
+                                            showAlert("Batas Waktu Berakhir", DEADLINE_EXPIRED_MESSAGE, "danger");
+                                            return;
+                                          }
                                           setIsGradedInfoOpen(false);
                                           setActiveMenu("daftar-tugas");
                                           setTaskFilter("ditolak");
                                           setSelectedTugas(t);
                                           setIsUploadModalOpen(true);
                                         }}
-                                        className="w-full py-2 px-3 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm flex items-center justify-center gap-2 cursor-pointer active:scale-98"
+                                        className={`w-full py-2 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 ${
+                                          isDeadlinePassed
+                                            ? "bg-slate-200 text-slate-400 cursor-not-allowed"
+                                            : "bg-rose-600 hover:bg-rose-700 text-white shadow-sm cursor-pointer active:scale-98"
+                                        }`}
                                       >
-                                        <Upload className="w-3.5 h-3.5" />
-                                        Perbaiki & Kirim Ulang Tugas Ini
+                                        {isDeadlinePassed ? <LockIcon className="w-3.5 h-3.5" /> : <Upload className="w-3.5 h-3.5" />}
+                                        {isDeadlinePassed ? "Pengumpulan Ditutup" : "Perbaiki & Kirim Ulang Tugas Ini"}
                                       </button>
                                     </div>
 
@@ -12672,7 +12904,7 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
       {!isExamOn && (
         <nav
           aria-label="Student Bottom Navigation"
-          className="fixed bottom-3 sm:bottom-6 left-4 right-4 sm:left-1/2 sm:-translate-x-1/2 sm:w-full sm:max-w-xl md:max-w-2xl z-[80] bg-white/95 backdrop-blur-xl border border-slate-200/80 rounded-3xl shadow-[0_20px_40px_-10px_rgba(0,0,0,0.15)] px-3 pt-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom,0px))] min-h-[72px] flex items-center justify-center overflow-visible"
+          className="fixed bottom-3 sm:bottom-6 left-4 right-4 sm:left-1/2 sm:-translate-x-1/2 sm:w-full sm:max-w-xl md:max-w-2xl z-[80] bg-white/95 border border-slate-200/80 rounded-3xl shadow-[0_20px_40px_-10px_rgba(0,0,0,0.15)] px-3 pt-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom,0px))] min-h-[72px] flex items-center justify-center overflow-visible"
         >
           <div className="w-full grid grid-cols-5 items-center overflow-visible">
             {/* 1. Ujung Kiri: Pesan */}

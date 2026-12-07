@@ -277,11 +277,8 @@ export const CuteLoadingScreen: React.FC<CuteLoadingScreenProps> = ({
       onClick={onDismiss}
       className={`${containerClasses} select-none transition-all duration-300 ${className}`}
     >
-      {/* Dashboard-style subtle ambient glow */}
-      <div className="absolute inset-0 pointer-events-none overflow-hidden">
-        <div className="absolute top-1/4 left-1/4 w-96 h-96 rounded-full bg-gradient-to-br from-[#85cc00]/15 to-emerald-400/5 blur-3xl" />
-        <div className="absolute bottom-1/4 right-1/4 w-96 h-96 rounded-full bg-gradient-to-tr from-emerald-500/15 to-[#85cc00]/5 blur-3xl" />
-      </div>
+      {/* Dashboard-style lightweight radial ambient glow */}
+      <div className="absolute inset-0 bg-[radial-gradient(circle_at_30%_30%,rgba(133,204,0,0.14),transparent_42%),radial-gradient(circle_at_75%_75%,rgba(16,185,129,0.12),transparent_45%)] pointer-events-none overflow-hidden" />
 
       <div className="relative z-10 flex flex-col items-center text-center max-w-sm mx-auto">
         <CuteMascotSvg size={150} hop={true} className="drop-shadow-sm" />

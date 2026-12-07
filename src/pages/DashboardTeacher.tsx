@@ -1,18 +1,31 @@
 import { SimulasiBKSettings } from "../components/teacher/SimulasiBKSettings";
 import { QuotaStatusWidget } from "../components/teacher/QuotaStatusWidget";
-import { DatabaseMaintenanceModal } from "../components/teacher/DatabaseMaintenanceModal";
-import { GoogleFormSyncModal } from "../components/teacher/GoogleFormSyncModal";
-import {
+const DatabaseMaintenanceModal = React.lazy(() =>
+  import("../components/teacher/DatabaseMaintenanceModal").then((m) => ({ default: m.DatabaseMaintenanceModal }))
+);
+const GoogleFormSyncModal = React.lazy(() =>
+  import("../components/teacher/GoogleFormSyncModal").then((m) => ({ default: m.GoogleFormSyncModal }))
+);
+import type {
   ExcelExportMode,
-  ExcelExportPreviewModal,
   ExcelPreviewStudentRow,
 } from "../components/teacher/ExcelExportPreviewModal";
+const ExcelExportPreviewModal = React.lazy(() =>
+  import("../components/teacher/ExcelExportPreviewModal").then((m) => ({ default: m.ExcelExportPreviewModal }))
+);
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "motion/react";
 import { useAuth } from "../AuthContext";
 import { db } from "../lib/firebase";
 import { getDriveImageUrl, getDriveImageFallbackUrl, getDrivePdfEmbedUrl } from "../lib/driveUtils";
+import {
+  SubmissionDeadlineConfig,
+  normalizeDeadlineConfig,
+  parseDeadlineTimestamp,
+  formatIndonesianDeadline,
+} from "../lib/deadlineUtils";
+import { DeadlineCountdownWidget } from "../components/DeadlineCountdownWidget";
 import { CuteLoadingScreen } from "../components/CuteLoadingScreen";
 import {
   doc,
@@ -121,8 +134,12 @@ const SimulasiChapterMenu = React.lazy(() =>
   import("../components/simulation/SimulasiChapterMenu").then((m) => ({ default: m.SimulasiChapterMenu }))
 );
 import { useNavigate } from "react-router-dom";
-import { ResetDashboardModal } from "../components/ResetDashboardModal";
-import { StorageManagerModal } from "../components/StorageManagerModal";
+const ResetDashboardModal = React.lazy(() =>
+  import("../components/ResetDashboardModal").then((m) => ({ default: m.ResetDashboardModal }))
+);
+const StorageManagerModal = React.lazy(() =>
+  import("../components/StorageManagerModal").then((m) => ({ default: m.StorageManagerModal }))
+);
 import { NotificationModal } from "../components/NotificationModal";
 import { ZoomPhotoModal } from "../components/teacher/ZoomPhotoModal";
 import { WhatsAppShareModal } from "../components/teacher/WhatsAppShareModal";
@@ -135,7 +152,9 @@ import { DownloadExamReportModal } from "../components/teacher/DownloadExamRepor
 import { EditExamModal } from "../components/teacher/EditExamModal";
 import { ResetStudentExamModal } from "../components/teacher/ResetStudentExamModal";
 import { ShareCbtExamModal } from "../components/teacher/ShareCbtExamModal";
-import { SupabaseSyncModal } from "../components/teacher/SupabaseSyncModal";
+const SupabaseSyncModal = React.lazy(() =>
+  import("../components/teacher/SupabaseSyncModal").then((m) => ({ default: m.SupabaseSyncModal }))
+);
 import { AddManualColumnModal } from "../components/teacher/AddManualColumnModal";
 import { DeleteColumnModal, DeletedBackupItem } from "../components/teacher/DeleteColumnModal";
 import { EditColumnModal, ColumnEditData } from "../components/teacher/EditColumnModal";
@@ -144,8 +163,12 @@ import type { ImportedExamQuestion } from "../components/teacher/BulkImportQuest
 const BulkImportQuestionsModal = React.lazy(() =>
   import("../components/teacher/BulkImportQuestionsModal").then((m) => ({ default: m.BulkImportQuestionsModal }))
 );
-import { ExamItemAnalysisModal } from "../components/teacher/ExamItemAnalysisModal";
-import { LiveProctoringModal } from "../components/teacher/LiveProctoringModal";
+const ExamItemAnalysisModal = React.lazy(() =>
+  import("../components/teacher/ExamItemAnalysisModal").then((m) => ({ default: m.ExamItemAnalysisModal }))
+);
+const LiveProctoringModal = React.lazy(() =>
+  import("../components/teacher/LiveProctoringModal").then((m) => ({ default: m.LiveProctoringModal }))
+);
 import { generateStudentRaporPdf, buildParentWaReportText } from "../lib/studentReportPdf";
 import { generateExamKisiKisiPdf, stripBabAndLingkupFromKisiTitle } from "../lib/examKisiKisiPdf";
 import { generateExamQuestionsPdf } from "../lib/examQuestionsPdf";
@@ -991,6 +1014,132 @@ export default function DashboardTeacher() {
     return defaults;
   });
   const [isEditingUserSettings, setIsEditingUserSettings] = useState(false);
+
+  // Semester Countdown Deadline State
+  const [submissionDeadline, setSubmissionDeadline] = useState<SubmissionDeadlineConfig | null>(() => {
+    try {
+      const cached = getLocalCache<any>("firas_cache_submission_deadline", 24 * 60 * 60 * 1000);
+      return normalizeDeadlineConfig(cached);
+    } catch (_) {
+      return null;
+    }
+  });
+  const [deadlineDateInput, setDeadlineDateInput] = useState<string>(() => {
+    try {
+      const cached = getLocalCache<any>("firas_cache_submission_deadline", 24 * 60 * 60 * 1000);
+      const norm = normalizeDeadlineConfig(cached);
+      return norm?.dateStr || "";
+    } catch (_) {
+      return "";
+    }
+  });
+  const [deadlineTimeInput, setDeadlineTimeInput] = useState<string>(() => {
+    try {
+      const cached = getLocalCache<any>("firas_cache_submission_deadline", 24 * 60 * 60 * 1000);
+      const norm = normalizeDeadlineConfig(cached);
+      return norm?.timeStr || "23:59";
+    } catch (_) {
+      return "23:59";
+    }
+  });
+  const [isSavingDeadline, setIsSavingDeadline] = useState(false);
+
+  const handleSaveDeadline = async () => {
+    if (!deadlineDateInput) {
+      showAlert("Validasi", "Silakan pilih tanggal batas akhir pengumpulan tugas & ujian terlebih dahulu.", "danger");
+      return;
+    }
+    const cleanTime = deadlineTimeInput || "23:59";
+    const ts = parseDeadlineTimestamp(deadlineDateInput, cleanTime);
+    if (!ts) {
+      showAlert("Validasi", "Format tanggal atau jam batas akhir tidak valid.", "danger");
+      return;
+    }
+
+    setIsSavingDeadline(true);
+    try {
+      const updatedAt = new Date().toISOString();
+      const payload: SubmissionDeadlineConfig = {
+        enabled: true,
+        dateStr: deadlineDateInput,
+        timeStr: cleanTime,
+        deadlineTimestamp: ts,
+        updatedAt,
+      };
+
+      setSubmissionDeadline(payload);
+      setLocalCache("firas_cache_submission_deadline", payload);
+
+      await Promise.allSettled([
+        setDoc(doc(db, "config", "submission_deadline"), payload, { merge: true }),
+        setDoc(doc(db, "config", "teacher_profile"), { submissionDeadline: payload, updatedAt }, { merge: true }),
+      ]);
+
+      if (isSupabaseConfigured && supabase) {
+        try {
+          await supabase.from("app_collections").upsert({
+            id: "config_submission_deadline",
+            collection_name: "config",
+            doc_id: "submission_deadline",
+            data: payload,
+            updated_at: updatedAt,
+          });
+        } catch (_) {}
+      }
+
+      showAlert(
+        "Berhasil",
+        `Hitung mundur batas akhir tugas & ujian diaktifkan sampai ${formatIndonesianDeadline(payload)}.`,
+        "alert"
+      );
+    } catch (err: any) {
+      console.warn("Gagal menyimpan deadline:", err);
+      showAlert("Gagal", "Terjadi kesalahan saat menyimpan batas waktu: " + (err?.message || err), "danger");
+    } finally {
+      setIsSavingDeadline(false);
+    }
+  };
+
+  const handleDisableDeadline = async () => {
+    setIsSavingDeadline(true);
+    try {
+      const updatedAt = new Date().toISOString();
+      const payload: SubmissionDeadlineConfig = {
+        enabled: false,
+        dateStr: deadlineDateInput || "",
+        timeStr: deadlineTimeInput || "23:59",
+        deadlineTimestamp: 0,
+        updatedAt,
+      };
+
+      setSubmissionDeadline(payload);
+      setLocalCache("firas_cache_submission_deadline", payload);
+
+      await Promise.allSettled([
+        setDoc(doc(db, "config", "submission_deadline"), payload, { merge: true }),
+        setDoc(doc(db, "config", "teacher_profile"), { submissionDeadline: payload, updatedAt }, { merge: true }),
+      ]);
+
+      if (isSupabaseConfigured && supabase) {
+        try {
+          await supabase.from("app_collections").upsert({
+            id: "config_submission_deadline",
+            collection_name: "config",
+            doc_id: "submission_deadline",
+            data: payload,
+            updated_at: updatedAt,
+          });
+        } catch (_) {}
+      }
+
+      showAlert("Berhasil", "Hitung mundur batas waktu tugas & ujian dinonaktifkan. Siswa dapat mengumpulkan tugas dan mengerjakan ujian kembali.", "alert");
+    } catch (err: any) {
+      console.warn("Gagal menonaktifkan deadline:", err);
+      showAlert("Gagal", "Terjadi kesalahan saat menonaktifkan batas waktu: " + (err?.message || err), "danger");
+    } finally {
+      setIsSavingDeadline(false);
+    }
+  };
 
   const getAlertClasses = (type: string) => {
     switch (type) {
@@ -2964,6 +3113,21 @@ export default function DashboardTeacher() {
           } catch (e) {
             console.warn("Failed fetching kktp_settings:", e);
           }
+
+          try {
+            const deadlineSnap = await getDoc(doc(db, "config", "submission_deadline"));
+            if (deadlineSnap.exists()) {
+              const norm = normalizeDeadlineConfig(deadlineSnap.data());
+              if (norm) {
+                setSubmissionDeadline(norm);
+                if (norm.dateStr) setDeadlineDateInput(norm.dateStr);
+                if (norm.timeStr) setDeadlineTimeInput(norm.timeStr);
+                setLocalCache("firas_cache_submission_deadline", norm);
+              }
+            }
+          } catch (e) {
+            console.warn("Failed fetching submission_deadline:", e);
+          }
         })(),
 
         // 12. Kisi-Kisi Ujian Links
@@ -2992,10 +3156,10 @@ export default function DashboardTeacher() {
   };
 
   useEffect(() => {
-    // Tampilkan maskot SiPinter cukup 500ms lalu langsung masuk ke dasbor guru
+    // Tampilkan maskot SiPinter singkat (150ms) agar langsung masuk ke dasbor guru
     const maxLoadingTimer = setTimeout(() => {
       setIsLoadingInitialData(false);
-    }, 500);
+    }, 150);
 
     // Initial fetch on mount with cache support
     fetchTeacherData(false);
@@ -8711,7 +8875,7 @@ export default function DashboardTeacher() {
               animate={{ scale: 1, opacity: 1, y: 0 }}
               exit={{ scale: 0.96, opacity: 0, y: 12 }}
               transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-              className="bg-white/95 backdrop-blur-xl rounded-3xl border border-slate-200/80 ring-1 ring-slate-900/5 p-7 sm:p-8 max-w-md w-full shadow-2xl overflow-hidden relative z-10"
+              className="bg-white rounded-3xl border border-slate-200/80 ring-1 ring-slate-900/5 p-7 sm:p-8 max-w-md w-full shadow-2xl overflow-hidden relative z-10"
             >
               <div className="flex justify-between items-center mb-6">
                 <div className="flex items-center gap-3">
@@ -8823,34 +8987,46 @@ export default function DashboardTeacher() {
         isOpen={modalConfig.isOpen}
         onClose={() => setModalConfig({ ...modalConfig, isOpen: false })}
       />
-      <ResetDashboardModal
-        isOpen={resetModalOpen}
-        onClose={() => setResetModalOpen(false)}
-        onConfirm={handleResetConfirm}
-      />
-      <StorageManagerModal
-        isOpen={isStorageModalOpen}
-        onClose={() => setIsStorageModalOpen(false)}
-        submissions={submissionsList}
-      />
-      <DatabaseMaintenanceModal
-        isOpen={isMaintenanceModalOpen}
-        healthInfo={maintenanceInfo}
-        isRechecking={isRecheckingMaintenance}
-        onRecheck={async () => {
-          const freshInfo = await runSupabaseHealthCheck(true);
-          if (freshInfo?.mode === "active") {
-            void fetchTeacherData(true);
-          }
-        }}
-        onDismiss={() => {
-          if (maintenanceInfo?.mode && maintenanceInfo.mode !== "active") {
-            sessionStorage.setItem("sipinter_maintenance_dismissed_mode", maintenanceInfo.mode);
-          }
-          setIsMaintenanceModalOpen(false);
-        }}
-        onOpenStorageMenu={() => handleMenuChange("manajemen-penyimpanan", 11)}
-      />
+      {resetModalOpen && (
+        <React.Suspense fallback={null}>
+          <ResetDashboardModal
+            isOpen={resetModalOpen}
+            onClose={() => setResetModalOpen(false)}
+            onConfirm={handleResetConfirm}
+          />
+        </React.Suspense>
+      )}
+      {isStorageModalOpen && (
+        <React.Suspense fallback={null}>
+          <StorageManagerModal
+            isOpen={isStorageModalOpen}
+            onClose={() => setIsStorageModalOpen(false)}
+            submissions={submissionsList}
+          />
+        </React.Suspense>
+      )}
+      {isMaintenanceModalOpen && (
+        <React.Suspense fallback={null}>
+          <DatabaseMaintenanceModal
+            isOpen={isMaintenanceModalOpen}
+            healthInfo={maintenanceInfo}
+            isRechecking={isRecheckingMaintenance}
+            onRecheck={async () => {
+              const freshInfo = await runSupabaseHealthCheck(true);
+              if (freshInfo?.mode === "active") {
+                void fetchTeacherData(true);
+              }
+            }}
+            onDismiss={() => {
+              if (maintenanceInfo?.mode && maintenanceInfo.mode !== "active") {
+                sessionStorage.setItem("sipinter_maintenance_dismissed_mode", maintenanceInfo.mode);
+              }
+              setIsMaintenanceModalOpen(false);
+            }}
+            onOpenStorageMenu={() => handleMenuChange("manajemen-penyimpanan", 11)}
+          />
+        </React.Suspense>
+      )}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-white">
         
         <header className="flex h-20 flex-shrink-0 items-center justify-between bg-gradient-to-r from-[#85cc00]/15 via-[#85cc00]/5 to-slate-50 px-4 sm:px-10 shadow-xs sticky top-0 z-50">
@@ -8937,10 +9113,8 @@ export default function DashboardTeacher() {
         </header>
 
         <div className={`flex-1 overflow-x-hidden overflow-y-auto bg-gradient-to-br from-emerald-50/60 via-slate-50 to-[#85cc00]/15 ${activeMenu === 'simulasi' ? 'p-0 md:p-1 pb-28 sm:pb-32' : 'p-4 sm:p-8 md:p-12 pb-28 sm:pb-32'} scroll-smooth flex flex-col relative`}>
-          {/* Decorative background green glow blobs (gradasi pada sela-sela frame agar tidak polos) */}
-          <div className="absolute top-10 left-10 w-96 h-96 rounded-full bg-gradient-to-br from-[#85cc00]/15 to-emerald-400/5 blur-3xl pointer-events-none z-0" />
-          <div className="absolute bottom-20 right-10 w-96 h-96 rounded-full bg-gradient-to-tr from-emerald-500/15 to-[#85cc00]/5 blur-3xl pointer-events-none z-0" />
-          <div className="absolute top-1/2 left-1/3 w-[500px] h-[500px] rounded-full bg-gradient-to-r from-emerald-200/10 to-[#85cc00]/10 blur-3xl pointer-events-none z-0" />
+          {/* Lightweight radial accent backdrop (no GPU blur-3xl repaint penalty) */}
+          <div className="absolute inset-0 bg-[radial-gradient(circle_at_15%_12%,rgba(133,204,0,0.12),transparent_38%),radial-gradient(circle_at_88%_85%,rgba(16,185,129,0.10),transparent_40%)] pointer-events-none z-0" />
 
           <div className="w-full relative z-10">
             <AnimatePresence mode="wait" custom={direction}>
@@ -9251,6 +9425,138 @@ export default function DashboardTeacher() {
                       </div>
                     </div>
 
+                    {/* Row 2.5: Hitung Mundur Batas Akhir Tugas & Ujian Siswa */}
+                    <div className="rounded-3xl border border-slate-200/80 bg-white p-6 sm:p-8 shadow-sm space-y-6">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                        <div className="flex items-start sm:items-center gap-3.5">
+                          <div className="h-11 w-11 rounded-2xl bg-amber-50 border border-amber-200 text-amber-600 flex items-center justify-center shrink-0">
+                            <Timer className="w-5 h-5" />
+                          </div>
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h3 className="text-lg font-bold text-slate-900">
+                                Hitung Mundur Deadline Tugas &amp; Ujian Siswa
+                              </h3>
+                              <DeadlineCountdownWidget
+                                variant="teacher-status-badge"
+                                config={submissionDeadline}
+                              />
+                            </div>
+                            <p className="text-xs sm:text-sm text-slate-500 mt-0.5 leading-relaxed">
+                              Atur hari, tanggal, dan jam batas akhir pengerjaan di akhir semester. Jika waktu habis, tombol kumpulkan tugas &amp; kerjakan ujian siswa otomatis terkunci.
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-end">
+                        <div className="md:col-span-4 space-y-2">
+                          <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider">
+                            Tanggal Batas Akhir
+                          </label>
+                          <div className="relative">
+                            <input
+                              type="date"
+                              value={deadlineDateInput}
+                              onChange={(e) => setDeadlineDateInput(e.target.value)}
+                              className="w-full h-12 px-4 text-sm font-semibold border border-slate-200 rounded-xl bg-white text-slate-900 focus:ring-2 focus:ring-[#85cc00]/40 focus:border-[#85cc00] outline-none transition-all"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="md:col-span-3 space-y-2">
+                          <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider">
+                            Jam Batas Akhir (24 Jam)
+                          </label>
+                          {(() => {
+                            const [hhRaw = "23", mmRaw = "59"] = String(deadlineTimeInput || "23:59").split(":");
+                            const currentHour = /^\d{2}$/.test(hhRaw) ? hhRaw : "23";
+                            const currentMinute = /^\d{2}$/.test(mmRaw) ? mmRaw : "59";
+                            return (
+                              <div className="w-full h-12 px-3 border border-slate-200 rounded-xl bg-white flex items-center justify-between gap-1.5 focus-within:ring-2 focus-within:ring-[#85cc00]/40 focus-within:border-[#85cc00] transition-all">
+                                <select
+                                  aria-label="Jam (00-23)"
+                                  value={currentHour}
+                                  onChange={(e) => setDeadlineTimeInput(`${e.target.value}:${currentMinute}`)}
+                                  className="flex-1 h-full bg-transparent text-sm font-bold text-slate-900 text-center tabular-nums outline-none cursor-pointer"
+                                >
+                                  {Array.from({ length: 24 }, (_, i) => String(i).padStart(2, "0")).map((h) => (
+                                    <option key={h} value={h}>
+                                      {h}
+                                    </option>
+                                  ))}
+                                </select>
+                                <span className="text-sm font-black text-slate-400">:</span>
+                                <select
+                                  aria-label="Menit (00-59)"
+                                  value={currentMinute}
+                                  onChange={(e) => setDeadlineTimeInput(`${currentHour}:${e.target.value}`)}
+                                  className="flex-1 h-full bg-transparent text-sm font-bold text-slate-900 text-center tabular-nums outline-none cursor-pointer"
+                                >
+                                  {Array.from({ length: 60 }, (_, i) => String(i).padStart(2, "0")).map((m) => (
+                                    <option key={m} value={m}>
+                                      {m}
+                                    </option>
+                                  ))}
+                                </select>
+                                <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 bg-slate-100 px-2 py-1 rounded-lg shrink-0">
+                                  WIB
+                                </span>
+                              </div>
+                            );
+                          })()}
+                        </div>
+
+                        <div className="md:col-span-5 flex flex-wrap items-center gap-2.5">
+                          <button
+                            type="button"
+                            onClick={handleSaveDeadline}
+                            disabled={isSavingDeadline}
+                            className="flex-1 h-12 px-5 bg-[#85cc00] hover:bg-[#74b300] text-slate-950 font-black text-xs uppercase tracking-wider rounded-xl transition-all shadow-sm active:scale-95 disabled:opacity-50 cursor-pointer inline-flex items-center justify-center gap-2 whitespace-nowrap"
+                          >
+                            <Save className="w-4 h-4 shrink-0" />
+                            <span>{isSavingDeadline ? "Menyimpan..." : "Simpan & Aktifkan"}</span>
+                          </button>
+
+                          {submissionDeadline?.enabled && (
+                            <button
+                              type="button"
+                              onClick={handleDisableDeadline}
+                              disabled={isSavingDeadline}
+                              className="h-12 px-4 bg-white border border-rose-200 text-rose-600 hover:bg-rose-50 font-bold text-xs uppercase tracking-wider rounded-xl transition-all active:scale-95 disabled:opacity-50 cursor-pointer inline-flex items-center justify-center gap-2 whitespace-nowrap"
+                            >
+                              <X className="w-4 h-4 shrink-0" />
+                              <span>Nonaktifkan</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Preview Hari, Tanggal, Jam & Hitung Mundur (Isolated Component) */}
+                      {(() => {
+                        const previewTs = parseDeadlineTimestamp(deadlineDateInput, deadlineTimeInput);
+                        const previewConfig =
+                          submissionDeadline?.enabled
+                            ? submissionDeadline
+                            : previewTs > 0
+                            ? {
+                                enabled: false,
+                                dateStr: deadlineDateInput,
+                                timeStr: deadlineTimeInput,
+                                deadlineTimestamp: previewTs,
+                              }
+                            : null;
+
+                        if (!previewConfig) return null;
+                        return (
+                          <DeadlineCountdownWidget
+                            variant="teacher-preview"
+                            config={previewConfig}
+                          />
+                        );
+                      })()}
+                    </div>
+
                     {/* Row 3: Informasi Sinkronisasi */}
                     <div className="p-6 rounded-3xl bg-white border border-slate-200/80 shadow-sm flex items-center gap-4">
                       <div className="h-10 w-10 rounded-xl bg-[#85cc00]/15 flex items-center justify-center text-[#6ea600] shrink-0">
@@ -9270,9 +9576,8 @@ export default function DashboardTeacher() {
                   <div className="space-y-10">
                     {/* TEACHER PROFILE & IDENTITY SECTION (Desain seperti Dasbor Siswa) */}
                     <div className="w-full bg-gradient-to-b from-white via-slate-50/80 to-slate-50/40 rounded-[2.5rem] p-6 sm:p-10 border border-slate-200/80 shadow-md relative overflow-hidden text-center">
-                      {/* Ambient background glows */}
-                      <div className="absolute top-0 right-0 w-80 h-80 bg-gradient-to-bl from-[#85cc00]/15 to-transparent rounded-full blur-3xl pointer-events-none" />
-                      <div className="absolute bottom-0 left-0 w-80 h-80 bg-gradient-to-tr from-sky-400/10 to-transparent rounded-full blur-3xl pointer-events-none" />
+                      {/* Lightweight radial ambient accent */}
+                      <div className="absolute inset-0 bg-[radial-gradient(circle_at_90%_10%,rgba(133,204,0,0.12),transparent_40%),radial-gradient(circle_at_10%_90%,rgba(56,189,248,0.08),transparent_40%)] pointer-events-none" />
 
                        {/* Top Bar removed clock per user request */}
 
@@ -12329,8 +12634,8 @@ export default function DashboardTeacher() {
                              )}
 
                              {isFullScreenRekap && createPortal(
-                               <div className="fixed inset-0 z-[9999999] bg-slate-950/90 backdrop-blur-2xl p-4 sm:p-6 flex flex-col w-screen h-screen overflow-hidden animate-in fade-in zoom-in-95 duration-200">
-                                 <div className="flex flex-wrap items-center justify-between gap-4 p-4 rounded-3xl bg-slate-900/95 backdrop-blur-xl border border-slate-700/80 text-white shrink-0 mb-4 shadow-2xl relative z-[10000000]">
+                               <div className="fixed inset-0 z-[9999999] bg-slate-950/95 p-4 sm:p-6 flex flex-col w-screen h-screen overflow-hidden animate-in fade-in duration-150">
+                                 <div className="flex flex-wrap items-center justify-between gap-4 p-4 rounded-3xl bg-slate-900 border border-slate-700/80 text-white shrink-0 mb-4 shadow-2xl relative z-[10000000]">
                                    <div className="flex items-center gap-3">
                                      <div className="w-10 h-10 rounded-2xl bg-[#85cc00]/20 text-[#85cc00] flex items-center justify-center font-bold border border-[#85cc00]/30 shadow-sm">
                                        <Maximize2 className="w-5 h-5" />
@@ -16769,61 +17074,65 @@ export default function DashboardTeacher() {
 
                   {/* Halaman Khusus Live Proctoring Ujian Siswa */}
                   {activeMenu === "live-proctoring" && (
-                    <LiveProctoringModal
-                      asPage={true}
-                      isOpen={true}
-                      onClose={() => {
-                        setProctoringExamModal({ isOpen: false, exam: null });
-                        setDirection(-1);
-                        setActiveMenu("ujian-siswa");
-                        window.scrollTo({ top: 0, behavior: "smooth" });
-                      }}
-                      exam={proctoringExamModal.exam || examsList[0]}
-                      examsList={examsList}
-                      onSelectExam={(nextExam) => setProctoringExamModal({ isOpen: true, exam: nextExam })}
-                      studentsList={studentsList}
-                      finalGradesList={finalGradesList}
-                      classesList={classesList}
-                      onRefreshGrades={() => {
-                        const targetExamId = (proctoringExamModal.exam || examsList[0])?.id;
-                        if (!targetExamId) return;
-                        getFinalGradesForExam(targetExamId)
-                          .then((examGrades) => {
-                            if (Array.isArray(examGrades) && examGrades.length > 0) {
-                              setFinalGradesList((prev) => {
-                                const map = new Map<string, any>();
-                                prev.forEach((g) => map.set(g.id, g));
-                                examGrades.forEach((g) => map.set(g.id, { ...(map.get(g.id) || {}), ...g }));
-                                const merged = Array.from(map.values());
-                                setLocalCache("firas_cache_final_grades", merged);
-                                return merged;
-                              });
-                            }
-                          })
-                          .catch(() => {});
-                      }}
-                    />
+                    <React.Suspense fallback={<div className="py-12 text-center text-sm font-semibold text-slate-500">Memuat Live Proctoring...</div>}>
+                      <LiveProctoringModal
+                        asPage={true}
+                        isOpen={true}
+                        onClose={() => {
+                          setProctoringExamModal({ isOpen: false, exam: null });
+                          setDirection(-1);
+                          setActiveMenu("ujian-siswa");
+                          window.scrollTo({ top: 0, behavior: "smooth" });
+                        }}
+                        exam={proctoringExamModal.exam || examsList[0]}
+                        examsList={examsList}
+                        onSelectExam={(nextExam) => setProctoringExamModal({ isOpen: true, exam: nextExam })}
+                        studentsList={studentsList}
+                        finalGradesList={finalGradesList}
+                        classesList={classesList}
+                        onRefreshGrades={() => {
+                          const targetExamId = (proctoringExamModal.exam || examsList[0])?.id;
+                          if (!targetExamId) return;
+                          getFinalGradesForExam(targetExamId)
+                            .then((examGrades) => {
+                              if (Array.isArray(examGrades) && examGrades.length > 0) {
+                                setFinalGradesList((prev) => {
+                                  const map = new Map<string, any>();
+                                  prev.forEach((g) => map.set(g.id, g));
+                                  examGrades.forEach((g) => map.set(g.id, { ...(map.get(g.id) || {}), ...g }));
+                                  const merged = Array.from(map.values());
+                                  setLocalCache("firas_cache_final_grades", merged);
+                                  return merged;
+                                });
+                              }
+                            })
+                            .catch(() => {});
+                        }}
+                      />
+                    </React.Suspense>
                   )}
 
                   {/* Halaman Khusus Statistik & Analisis Butir Soal CBT */}
                   {activeMenu === "analisis-cbt" && (
-                    <ExamItemAnalysisModal
-                      asPage={true}
-                      isOpen={true}
-                      onClose={() => {
-                        setAnalysisExamModal({ isOpen: false, exam: null });
-                        setDirection(-1);
-                        setActiveMenu("ujian-siswa");
-                        window.scrollTo({ top: 0, behavior: "smooth" });
-                      }}
-                      exam={analysisExamModal.exam || examsList[0]}
-                      examsList={examsList}
-                      onSelectExam={(nextExam) => setAnalysisExamModal({ isOpen: true, exam: nextExam })}
-                      studentsList={studentsList}
-                      finalGradesList={finalGradesList}
-                      classesList={classesList}
-                      onGradeUpdated={() => fetchTeacherData(false)}
-                    />
+                    <React.Suspense fallback={<div className="py-12 text-center text-sm font-semibold text-slate-500">Memuat Analisis CBT...</div>}>
+                      <ExamItemAnalysisModal
+                        asPage={true}
+                        isOpen={true}
+                        onClose={() => {
+                          setAnalysisExamModal({ isOpen: false, exam: null });
+                          setDirection(-1);
+                          setActiveMenu("ujian-siswa");
+                          window.scrollTo({ top: 0, behavior: "smooth" });
+                        }}
+                        exam={analysisExamModal.exam || examsList[0]}
+                        examsList={examsList}
+                        onSelectExam={(nextExam) => setAnalysisExamModal({ isOpen: true, exam: nextExam })}
+                        studentsList={studentsList}
+                        finalGradesList={finalGradesList}
+                        classesList={classesList}
+                        onGradeUpdated={() => fetchTeacherData(false)}
+                      />
+                    </React.Suspense>
                   )}
 
                   </motion.div>
@@ -16837,7 +17146,7 @@ export default function DashboardTeacher() {
         {!isGradingModalOpen && (
           <nav
             aria-label="Teacher Bottom Navigation"
-            className="fixed bottom-3 sm:bottom-6 left-4 right-4 sm:left-1/2 sm:-translate-x-1/2 sm:w-full sm:max-w-xl md:max-w-2xl z-[80] bg-white/95 backdrop-blur-xl border border-slate-200/80 rounded-3xl shadow-[0_20px_40px_-10px_rgba(0,0,0,0.15)] px-3 pt-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom,0px))] min-h-[72px] flex items-center justify-center overflow-visible"
+            className="fixed bottom-3 sm:bottom-6 left-4 right-4 sm:left-1/2 sm:-translate-x-1/2 sm:w-full sm:max-w-xl md:max-w-2xl z-[80] bg-white/95 border border-slate-200/80 rounded-3xl shadow-[0_20px_40px_-10px_rgba(0,0,0,0.15)] px-3 pt-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom,0px))] min-h-[72px] flex items-center justify-center overflow-visible"
           >
             <div className="w-full grid grid-cols-5 items-center overflow-visible">
               {/* 1. Ujung Kiri: Tugas */}
@@ -18103,17 +18412,21 @@ export default function DashboardTeacher() {
         </div>
       )}
 
-      <GoogleFormSyncModal
-        isOpen={googleFormSyncModal.isOpen}
-        onClose={() => setGoogleFormSyncModal({ isOpen: false })}
-        examsList={examsList}
-        studentsList={studentsList}
-        classesList={classesList}
-        finalGradesList={finalGradesList}
-        initialExamId={googleFormSyncModal.examId}
-        initialFormUrlOrId={googleFormSyncModal.formUrlOrId}
-        onSyncSuccess={handleGoogleFormSyncSuccess}
-      />
+      {googleFormSyncModal.isOpen && (
+        <React.Suspense fallback={null}>
+          <GoogleFormSyncModal
+            isOpen={googleFormSyncModal.isOpen}
+            onClose={() => setGoogleFormSyncModal({ isOpen: false })}
+            examsList={examsList}
+            studentsList={studentsList}
+            classesList={classesList}
+            finalGradesList={finalGradesList}
+            initialExamId={googleFormSyncModal.examId}
+            initialFormUrlOrId={googleFormSyncModal.formUrlOrId}
+            onSyncSuccess={handleGoogleFormSyncSuccess}
+          />
+        </React.Suspense>
+      )}
 
       {/* Edit Exam & Duration Modal */}
       <EditExamModal
@@ -18265,13 +18578,17 @@ export default function DashboardTeacher() {
       />
 
       {/* Supabase Database Sync Modal */}
-      <SupabaseSyncModal
-        isOpen={isSupabaseModalOpen}
-        onClose={() => setIsSupabaseModalOpen(false)}
-        onSuccessRefresh={() => {
-          fetchTeacherData(true);
-        }}
-      />
+      {isSupabaseModalOpen && (
+        <React.Suspense fallback={null}>
+          <SupabaseSyncModal
+            isOpen={isSupabaseModalOpen}
+            onClose={() => setIsSupabaseModalOpen(false)}
+            onSuccessRefresh={() => {
+              fetchTeacherData(true);
+            }}
+          />
+        </React.Suspense>
+      )}
 
       {/* Excel Export Options Modal */}
       {isExcelExportModalOpen && (
@@ -18392,20 +18709,24 @@ export default function DashboardTeacher() {
         </div>
       )}
 
-      <ExcelExportPreviewModal
-        isOpen={excelPreviewModal.isOpen}
-        onClose={() => setExcelPreviewModal((prev) => ({ ...prev, isOpen: false }))}
-        onBackToOptions={() => setIsExcelExportModalOpen(true)}
-        initialMode={excelPreviewModal.mode}
-        schoolName={String((userSettings as any)?.schoolName || "SMA Negeri 1 Cililin")}
-        subjectName={String(userSettings?.subjectName || "Informatika")}
-        semester={String(userSettings?.semester || "Ganjil")}
-        kktpScore={kktpScore}
-        selectedClassFilter={selectedClassFilter}
-        evaluations={excelPreviewData.evaluations}
-        allRows={excelPreviewData.allRows}
-        onConfirmDownload={handleDownloadExcel}
-      />
+      {excelPreviewModal.isOpen && (
+        <React.Suspense fallback={null}>
+          <ExcelExportPreviewModal
+            isOpen={excelPreviewModal.isOpen}
+            onClose={() => setExcelPreviewModal((prev) => ({ ...prev, isOpen: false }))}
+            onBackToOptions={() => setIsExcelExportModalOpen(true)}
+            initialMode={excelPreviewModal.mode}
+            schoolName={String((userSettings as any)?.schoolName || "SMA Negeri 1 Cililin")}
+            subjectName={String(userSettings?.subjectName || "Informatika")}
+            semester={String(userSettings?.semester || "Ganjil")}
+            kktpScore={kktpScore}
+            selectedClassFilter={selectedClassFilter}
+            evaluations={excelPreviewData.evaluations}
+            allRows={excelPreviewData.allRows}
+            onConfirmDownload={handleDownloadExcel}
+          />
+        </React.Suspense>
+      )}
 
       {/* Assignment Preview Modal */}
       <AssignmentPreviewModal

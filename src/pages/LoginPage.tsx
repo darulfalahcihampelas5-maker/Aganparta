@@ -680,7 +680,7 @@ export default function LoginPage() {
       <div className="w-full max-w-[460px] mx-auto relative z-10 flex flex-col items-center">
         
         {/* Main Authentication Card */}
-        <div className="w-full bg-white/85 backdrop-blur-2xl rounded-[2.5rem] border border-slate-200/80 shadow-[0_20px_60px_-15px_rgba(0,0,0,0.06),0_0_1px_1px_rgba(0,0,0,0.03)] p-7 sm:p-10 relative overflow-hidden transition-all duration-300">
+        <div className="w-full bg-white/95 rounded-[2.5rem] border border-slate-200/80 shadow-[0_20px_60px_-15px_rgba(0,0,0,0.06),0_0_1px_1px_rgba(0,0,0,0.03)] p-7 sm:p-10 relative overflow-hidden transition-all duration-300">
           {/* Top Elegant Gradient Accent */}
           <div className="absolute top-0 inset-x-0 h-1.5 bg-gradient-to-r from-transparent via-[#85cc00] to-transparent" />
 
@@ -1033,7 +1033,7 @@ export default function LoginPage() {
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.18 }}
-              className="fixed inset-0 bg-slate-950/50 backdrop-blur-md"
+              className="fixed inset-0 bg-slate-950/60"
               onClick={() => setShowForgotHelp(false)}
             />
             <motion.div
@@ -1041,7 +1041,7 @@ export default function LoginPage() {
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.96, y: 12 }}
               transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-              className="relative z-10 bg-white/95 backdrop-blur-xl rounded-[2.5rem] max-w-md w-full p-6 sm:p-8 shadow-2xl border border-slate-200/80"
+              className="relative z-10 bg-white rounded-[2.5rem] max-w-md w-full p-6 sm:p-8 shadow-2xl border border-slate-200/80"
             >
               <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-100">
                 <div className="flex items-center gap-2.5">
