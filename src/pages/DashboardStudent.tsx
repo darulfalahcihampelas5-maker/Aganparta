@@ -1663,17 +1663,41 @@ export default function DashboardStudent() {
     uts: 10,
     uas: 20,
   });
+  const [kktpScore, setKktpScore] = useState<number>(() => {
+    try {
+      const cachedKktp = getLocalCache<number>("firas_cache_kktp", 24 * 60 * 60 * 1000);
+      if (cachedKktp !== null && cachedKktp !== undefined && !isNaN(Number(cachedKktp))) {
+        return Number(cachedKktp);
+      }
+      const cachedRubric = getLocalCache<any>("firas_cache_rubric", 24 * 60 * 60 * 1000);
+      if (cachedRubric && (cachedRubric.kktp !== undefined || cachedRubric.kkm !== undefined)) {
+        const val = Number(cachedRubric.kktp ?? cachedRubric.kkm);
+        if (!isNaN(val) && val >= 0 && val <= 100) return val;
+      }
+    } catch (_) {}
+    return 75;
+  });
 
-  // Fetch Grading Rubric from Firestore with cache & real-time snapshot listener
+  // Fetch Grading Rubric & KKTP from cloud with cache fallback
   useEffect(() => {
     const cacheKey = "firas_cache_rubric";
     const cached = getLocalCache<any>(cacheKey, 24 * 60 * 60 * 1000);
     if (cached) {
       setRubric(cached);
-      return;
+      if (cached.kktp !== undefined || cached.kkm !== undefined) {
+        const val = Number(cached.kktp ?? cached.kkm);
+        if (!isNaN(val) && val >= 0 && val <= 100) setKktpScore(val);
+      }
     }
-    if (isFirebaseQuotaExhausted()) return;
+
+    const cachedKktp = getLocalCache<number>("firas_cache_kktp", 24 * 60 * 60 * 1000);
+    if (cachedKktp !== null && cachedKktp !== undefined && !isNaN(Number(cachedKktp))) {
+      setKktpScore(Number(cachedKktp));
+    }
+
+    let cancelled = false;
     getDoc(doc(db, "config", "grading_rubric")).then((docSnap) => {
+      if (cancelled) return;
       if (docSnap && docSnap.exists()) {
         const data = docSnap.data();
         const r = {
@@ -1681,12 +1705,37 @@ export default function DashboardStudent() {
           tugas: Number(data.tugas) ?? 50,
           uts: Number(data.uts) ?? 10,
           uas: Number(data.uas) ?? 20,
+          ...(data.kktp !== undefined ? { kktp: Number(data.kktp) } : {}),
+          ...(data.kkm !== undefined ? { kkm: Number(data.kkm) } : {}),
         };
         setRubric(r);
         setLocalCache(cacheKey, r);
+        if (data.kktp !== undefined || data.kkm !== undefined) {
+          const val = Number(data.kktp ?? data.kkm);
+          if (!isNaN(val) && val >= 0 && val <= 100) {
+            setKktpScore(val);
+            setLocalCache("firas_cache_kktp", val);
+          }
+        }
       }
     }).catch(() => {});
-  }, []);
+
+    getDoc(doc(db, "config", "kktp_settings")).then((docSnap) => {
+      if (cancelled) return;
+      if (docSnap && docSnap.exists()) {
+        const data = docSnap.data();
+        const val = Number(data?.kktp ?? data?.kkm);
+        if (!isNaN(val) && val >= 0 && val <= 100) {
+          setKktpScore(val);
+          setLocalCache("firas_cache_kktp", val);
+        }
+      }
+    }).catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeMenu]);
 
   // Announcement interaction
   const [viewedAnnouncement, setViewedAnnouncement] = useState<any>(null);
@@ -4319,11 +4368,11 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
   const predikatAkhir = useMemo(() => {
     const avg = rataRataSemester;
     if (avg === 0) return "-";
-    if (avg >= 92) return "A";
-    if (avg >= 84) return "B";
-    if (avg >= 75) return "C";
+    if (avg >= Math.max(92, kktpScore)) return "A";
+    if (avg >= Math.max(84, kktpScore)) return "B";
+    if (avg >= kktpScore) return "C";
     return "D";
-  }, [rataRataSemester]);
+  }, [rataRataSemester, kktpScore]);
 
   const predikatColor = useMemo(() => {
     const pred = predikatAkhir;
@@ -5564,11 +5613,11 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
     const effectivePredikat =
       effectiveRaporScore === 0
         ? "-"
-        : effectiveRaporScore >= 92
+        : effectiveRaporScore >= Math.max(92, kktpScore)
         ? "A"
-        : effectiveRaporScore >= 84
+        : effectiveRaporScore >= Math.max(84, kktpScore)
         ? "B"
-        : effectiveRaporScore >= 75
+        : effectiveRaporScore >= kktpScore
         ? "C"
         : "D";
 
@@ -5604,7 +5653,7 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
         ? {
             finalScore: effectiveRaporScore,
             predikat: effectivePredikat || predikatAkhir,
-            kkm: 75,
+            kkm: kktpScore,
             nilaiKehadiran: reportCardGrade?.nilaiKehadiran ?? 0,
             avgTugas: reportCardGrade?.avgTugas ?? 0,
             nilaiUts: reportCardGrade?.nilaiUts ?? 0,
@@ -7470,8 +7519,14 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                 <div className="space-y-6 max-w-[1400px] mx-auto px-1 sm:px-4 pb-12 animate-in fade-in duration-300">
                   <div className="flex flex-col md:flex-row md:items-center justify-between mt-4 mb-6 gap-4">
                     <div>
-                      <h2 className="text-3xl sm:text-4xl font-display font-bold bg-gradient-to-r from-slate-900 to-slate-700 bg-clip-text text-transparent tracking-tight leading-tight">Nilai Siswa</h2>
-                      <p className="text-sm font-semibold text-slate-500 mt-1">Kumpulan nilai dari setiap tugas yang telah Anda kerjakan.</p>
+                      <div className="flex items-center gap-3 flex-wrap">
+                        <h2 className="text-3xl sm:text-4xl font-display font-bold bg-gradient-to-r from-slate-900 to-slate-700 bg-clip-text text-transparent tracking-tight leading-tight">Nilai Siswa</h2>
+                        <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-black uppercase tracking-wider shadow-xs">
+                          <Award className="w-3.5 h-3.5 text-emerald-600" />
+                          KKTP / KKM: {kktpScore}
+                        </span>
+                      </div>
+                      <p className="text-sm font-semibold text-slate-500 mt-1">Kumpulan nilai dari setiap tugas yang telah Anda kerjakan (batas ketuntasan minimal: {kktpScore}).</p>
                     </div>
                     <button
                       type="button"
@@ -7539,7 +7594,7 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                                 }
                               : undefined,
                             finalRaporScore: reportCardGrade?.finalScore ?? rataRataSemester ?? 0,
-                            kkm: 75,
+                            kkm: kktpScore,
                           });
                           setSyncToastMessage("Rapor Nilai & Presensi PDF berhasil diunduh!");
                           setTimeout(() => setSyncToastMessage(""), 3000);
@@ -7649,31 +7704,36 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                               <div className="flex flex-col items-center gap-3 z-10 w-full max-w-[280px]">
                                  {(() => {
                                    const score = reportCardGrade?.finalScore || 0;
-                                   let label = "DI BAWAH KKM";
+                                   const isTuntasKktp = score >= kktpScore;
+                                   let label = "BELUM TUNTAS (DI BAWAH KKTP)";
                                    let color = "text-rose-700";
-                                   let bg = "bg-white/90";
-                                   let border = "border-rose-200";
-                                   
-                                   if (score >= 92) {
-                                     label = "SANGAT BAIK (A)";
-                                     color = "text-emerald-700";
-                                     border = "border-emerald-200";
-                                   } else if (score >= 84) {
-                                     label = "BAIK (B)";
-                                     color = "text-blue-700";
-                                     border = "border-blue-200";
-                                   } else if (score >= 75) {
-                                     label = "CUKUP / TUNTAS (C)";
-                                     color = "text-slate-800";
-                                     border = "border-slate-200";
+                                   let bg = "bg-white/95";
+                                   let border = "border-rose-300";
+
+                                   if (isTuntasKktp) {
+                                     if (score >= Math.max(92, kktpScore)) {
+                                       label = "SANGAT BAIK (A) • TUNTAS";
+                                       color = "text-emerald-700";
+                                       border = "border-emerald-200";
+                                     } else if (score >= Math.max(84, kktpScore)) {
+                                       label = "BAIK (B) • TUNTAS";
+                                       color = "text-emerald-700";
+                                       border = "border-emerald-200";
+                                     } else {
+                                       label = "CUKUP (C) • TUNTAS";
+                                       color = "text-emerald-700";
+                                       border = "border-emerald-200";
+                                     }
                                    }
-                                   
+
                                    return (
                                      <>
-                                       <div className={`px-6 py-4 rounded-2xl border-2 ${bg} ${border} ${color} font-black text-sm tracking-[0.2em] whitespace-nowrap flex items-center justify-center text-center w-full shadow-sm`}>
+                                       <div className={`px-5 py-4 rounded-2xl border-2 ${bg} ${border} ${color} font-black text-xs sm:text-sm tracking-[0.12em] flex items-center justify-center text-center w-full shadow-sm`}>
                                          {label}
                                        </div>
-                                       <p className="text-[10px] text-slate-900/40 font-bold uppercase tracking-widest text-center">KKM STANDAR: 75</p>
+                                       <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-xl bg-white/85 border border-white/60 shadow-xs">
+                                         <span className="text-[11px] text-slate-900 font-black uppercase tracking-widest">NILAI KKTP / KKM: {kktpScore}</span>
+                                       </div>
                                      </>
                                    );
                                  })()}
@@ -7700,22 +7760,23 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                           </div>
                         ) : (
                           combinedGrades.map((g, idx) => {
-                            const score = g.nilai;
-                            const isExcellent = score >= 92;
-                            const isGood = score >= 84 && score < 92;
-                            const isPassing = score >= 75 && score < 84;
-                            
-                            let predikatLabel = "Kurang (D)";
+                            const score = Number(g.nilai) || 0;
+                            const isTuntasItem = score >= kktpScore;
+                            const isExcellent = score >= Math.max(92, kktpScore);
+                            const isGood = score >= Math.max(84, kktpScore) && score < Math.max(92, kktpScore);
+                            const isPassing = isTuntasItem && !isExcellent && !isGood;
+
+                            let predikatLabel = "Belum Tuntas (D)";
                             let cardBg = "bg-rose-50/70 border-rose-500 text-rose-900";
                             if (isExcellent) {
-                              predikatLabel = "Sangat Baik (A)";
+                              predikatLabel = "Sangat Baik (A) • Tuntas";
                               cardBg = "bg-emerald-50/70 border-emerald-500 text-emerald-900";
                             } else if (isGood) {
-                              predikatLabel = "Baik (B)";
+                              predikatLabel = "Baik (B) • Tuntas";
                               cardBg = "bg-blue-50/70 border-blue-500 text-blue-900";
                             } else if (isPassing) {
-                              predikatLabel = "Cukup (C)";
-                              cardBg = "bg-amber-50/70 border-amber-500 text-amber-900";
+                              predikatLabel = "Cukup (C) • Tuntas";
+                              cardBg = "bg-emerald-50/50 border-emerald-400 text-emerald-900";
                             }
 
                             let sequentialText = "-";
@@ -7778,42 +7839,47 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
 
                   {/* Rubrik Penilaian Predikat */}
                   <div className="bg-white p-6 rounded-[2rem] border border-slate-200 shadow-sm overflow-hidden">
-                    <div className="flex items-center gap-3 mb-6">
-                      <div className="w-1.5 h-6 bg-blue-600 rounded-full"></div>
-                      <h3 className="text-sm font-black uppercase tracking-widest text-slate-900">Rubrik Penilaian Predikat</h3>
+                    <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
+                      <div className="flex items-center gap-3">
+                        <div className="w-1.5 h-6 bg-blue-600 rounded-full"></div>
+                        <h3 className="text-sm font-black uppercase tracking-widest text-slate-900">Rubrik Penilaian Predikat</h3>
+                      </div>
+                      <span className="px-3.5 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-black uppercase tracking-wider">
+                        Nilai KKTP / KKM: {kktpScore}
+                      </span>
                     </div>
                     <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                       <div className="p-4 bg-emerald-50 border border-emerald-100 rounded-2xl flex flex-col items-center text-center gap-2">
                         <span className="text-2xl font-black text-emerald-600">A</span>
                         <div className="space-y-0.5">
                           <p className="text-[10px] font-black uppercase text-emerald-700 tracking-tight">Rentang Nilai</p>
-                          <p className="text-xs font-bold text-slate-600">92 - 100</p>
+                          <p className="text-xs font-bold text-slate-600">{Math.max(92, kktpScore)} - 100</p>
                         </div>
-                        <span className="px-3 py-1 bg-emerald-500 text-white text-[9px] font-black rounded-lg uppercase">Sangat Baik</span>
+                        <span className="px-3 py-1 bg-emerald-500 text-white text-[9px] font-black rounded-lg uppercase">Sangat Baik • Tuntas</span>
                       </div>
                       <div className="p-4 bg-blue-50 border border-blue-100 rounded-2xl flex flex-col items-center text-center gap-2">
                         <span className="text-2xl font-black text-blue-600">B</span>
                         <div className="space-y-0.5">
                           <p className="text-[10px] font-black uppercase text-blue-700 tracking-tight">Rentang Nilai</p>
-                          <p className="text-xs font-bold text-slate-600">84 - 91</p>
+                          <p className="text-xs font-bold text-slate-600">{Math.max(84, kktpScore)} - {Math.max(92, kktpScore) - 1}</p>
                         </div>
-                        <span className="px-3 py-1 bg-blue-500 text-white text-[9px] font-black rounded-lg uppercase">Baik</span>
+                        <span className="px-3 py-1 bg-blue-500 text-white text-[9px] font-black rounded-lg uppercase">Baik • Tuntas</span>
                       </div>
                       <div className="p-4 bg-amber-50 border border-amber-100 rounded-2xl flex flex-col items-center text-center gap-2">
                         <span className="text-2xl font-black text-amber-600">C</span>
                         <div className="space-y-0.5">
                           <p className="text-[10px] font-black uppercase text-amber-700 tracking-tight">Rentang Nilai</p>
-                          <p className="text-xs font-bold text-slate-600">75 - 83</p>
+                          <p className="text-xs font-bold text-slate-600">{kktpScore <= 83 ? `${kktpScore} - 83` : `>= ${kktpScore}`}</p>
                         </div>
-                        <span className="px-3 py-1 bg-amber-500 text-white text-[9px] font-black rounded-lg uppercase">Cukup</span>
+                        <span className="px-3 py-1 bg-amber-500 text-white text-[9px] font-black rounded-lg uppercase">Cukup • Tuntas</span>
                       </div>
                       <div className="p-4 bg-rose-50 border border-rose-100 rounded-2xl flex flex-col items-center text-center gap-2">
                         <span className="text-2xl font-black text-rose-600">D</span>
                         <div className="space-y-0.5">
                           <p className="text-[10px] font-black uppercase text-rose-700 tracking-tight">Rentang Nilai</p>
-                          <p className="text-xs font-bold text-slate-600">{'<'} 75</p>
+                          <p className="text-xs font-bold text-slate-600">{'<'} {kktpScore}</p>
                         </div>
-                        <span className="px-3 py-1 bg-rose-500 text-white text-[9px] font-black rounded-lg uppercase">Kurang</span>
+                        <span className="px-3 py-1 bg-rose-500 text-white text-[9px] font-black rounded-lg uppercase">Belum Tuntas</span>
                       </div>
                     </div>
                   </div>

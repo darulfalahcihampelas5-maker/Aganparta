@@ -26,6 +26,8 @@ export interface ExcelPreviewStudentRow {
   kelasClean: string;
   presenceScore: number;
   nilaiRapor: number | string;
+  nilaiErapor: number | string;
+  isTuntas: boolean;
   gradeValues: ExcelPreviewGradeCell[];
   missingCount: number;
   totalApplicable: number;
@@ -39,6 +41,8 @@ export interface ExcelExportPreviewModalProps {
   initialMode: ExcelExportMode;
   schoolName: string;
   subjectName: string;
+  semester?: string;
+  kktpScore?: number;
   selectedClassFilter: string;
   evaluations: Array<{ id: string; title: string; type: "assignment" | "exam" }>;
   allRows: ExcelPreviewStudentRow[];
@@ -52,6 +56,8 @@ export const ExcelExportPreviewModal: React.FC<ExcelExportPreviewModalProps> = (
   initialMode,
   schoolName,
   subjectName,
+  semester = "Ganjil",
+  kktpScore = 75,
   selectedClassFilter,
   evaluations,
   allRows,
@@ -123,6 +129,9 @@ export const ExcelExportPreviewModal: React.FC<ExcelExportPreviewModalProps> = (
     selectedClassFilter && selectedClassFilter !== "SEMUA_KELAS"
       ? selectedClassFilter.replace(/^kelas\s*/i, "").trim().toUpperCase()
       : "SEMUA KELAS";
+
+  const isSemesterGenap = String(semester || "").toLowerCase().includes("genap");
+  const maxErapor = isSemesterGenap ? 91 : 90;
 
   const modeTitle =
     activeMode === "complete"
@@ -265,7 +274,7 @@ export const ExcelExportPreviewModal: React.FC<ExcelExportPreviewModalProps> = (
                 LAPORAN PENILAIAN - {subjectName.toUpperCase()} - {cleanClassLabel} ({modeTitle.toUpperCase()})
               </div>
               <div className="text-[11px] italic text-slate-500">
-                Menampilkan {visibleRows.length} dari {modeFilteredRows.length} siswa • Sel merah menandakan nilai masih kosong (-)
+                Menampilkan {visibleRows.length} dari {modeFilteredRows.length} siswa • Semester {isSemesterGenap ? "Genap" : "Ganjil"} (Maks. Erapor: {maxErapor}) • KKTP: {kktpScore} • Sel merah menandakan nilai masih kosong (-)
               </div>
             </div>
 
@@ -322,7 +331,13 @@ export const ExcelExportPreviewModal: React.FC<ExcelExportPreviewModalProps> = (
                         </th>
                       ))}
                       <th className="border border-slate-400 px-3 py-2.5 text-center font-black whitespace-nowrap bg-slate-300">
-                        Nilai Rapor
+                        Nilai Rapor Murni
+                      </th>
+                      <th className="border border-slate-400 px-3 py-2.5 text-center font-black whitespace-nowrap bg-slate-300">
+                        Nilai Erapor
+                      </th>
+                      <th className="border border-slate-400 px-3 py-2.5 text-center font-black whitespace-nowrap bg-slate-300">
+                        Status Ketuntasan
                       </th>
                     </tr>
                   </thead>
@@ -393,6 +408,24 @@ export const ExcelExportPreviewModal: React.FC<ExcelExportPreviewModalProps> = (
                           }`}
                         >
                           {row.nilaiRapor}
+                        </td>
+                        <td
+                          className={`border border-slate-300 px-3 py-2 text-center font-mono font-black text-sm ${
+                            row.nilaiErapor === "-"
+                              ? "bg-[#FFC7CE] text-[#9C0006]"
+                              : "bg-slate-100 text-slate-950"
+                          }`}
+                        >
+                          {row.nilaiErapor}
+                        </td>
+                        <td
+                          className={`border border-slate-300 px-3 py-2 text-center font-bold whitespace-nowrap ${
+                            row.isTuntas
+                              ? "bg-[#E6F4EA] text-[#137333]"
+                              : "bg-[#FFC7CE] text-[#9C0006]"
+                          }`}
+                        >
+                          {row.isTuntas ? "Tuntas" : "Belum Tuntas"}
                         </td>
                       </tr>
                     ))}

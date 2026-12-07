@@ -1405,6 +1405,29 @@ export default function DashboardTeacher() {
   const [editUas, setEditUas] = useState("20");
   const [isSavingRubric, setIsSavingRubric] = useState(false);
 
+  // KKTP / KKM State
+  const [kktpScore, setKktpScore] = useState<number>(() => {
+    try {
+      const cached = localStorage.getItem("firas_cache_kktp");
+      if (cached) {
+        const parsed = Number(JSON.parse(cached));
+        if (!isNaN(parsed) && parsed >= 0 && parsed <= 100) return parsed;
+      }
+    } catch (_) {}
+    return 75;
+  });
+  const [kktpInput, setKktpInput] = useState<string>(() => {
+    try {
+      const cached = localStorage.getItem("firas_cache_kktp");
+      if (cached) {
+        const parsed = Number(JSON.parse(cached));
+        if (!isNaN(parsed) && parsed >= 0 && parsed <= 100) return String(parsed);
+      }
+    } catch (_) {}
+    return "75";
+  });
+  const [isSavingKktp, setIsSavingKktp] = useState(false);
+
   // --- Buku Nilai Table Inline Edit & Manual Column States ---
   const [isEditingRekapTable, setIsEditingRekapTable] = useState(false);
   const [isFullScreenRekap, setIsFullScreenRekap] = useState(false);
@@ -2878,7 +2901,7 @@ export default function DashboardTeacher() {
           }
         })(),
 
-        // 11. Rubric
+        // 11. Rubric & KKTP
         (async () => {
           const cachedRubric = !forceRefresh && getLocalCache<any>("firas_cache_rubric", 24 * 60 * 60 * 1000);
           if (cachedRubric) {
@@ -2887,6 +2910,13 @@ export default function DashboardTeacher() {
             setEditTugas(String(cachedRubric.tugas ?? 50));
             setEditUts(String(cachedRubric.uts ?? 10));
             setEditUas(String(cachedRubric.uas ?? 20));
+            if (cachedRubric.kktp !== undefined || cachedRubric.kkm !== undefined) {
+              const cachedKktp = Number(cachedRubric.kktp ?? cachedRubric.kkm);
+              if (!isNaN(cachedKktp) && cachedKktp >= 0 && cachedKktp <= 100) {
+                setKktpScore(cachedKktp);
+                setKktpInput(String(cachedKktp));
+              }
+            }
           } else {
             try {
               const docSnap = await getDoc(doc(db, "config", "grading_rubric"));
@@ -2897,6 +2927,8 @@ export default function DashboardTeacher() {
                   tugas: Number(data.tugas) ?? 50,
                   uts: Number(data.uts) ?? 10,
                   uas: Number(data.uas) ?? 20,
+                  ...(data.kktp !== undefined ? { kktp: Number(data.kktp) } : {}),
+                  ...(data.kkm !== undefined ? { kkm: Number(data.kkm) } : {}),
                 };
                 setRubric(r);
                 setEditKehadiran(String(r.kehadiran));
@@ -2904,10 +2936,33 @@ export default function DashboardTeacher() {
                 setEditUts(String(r.uts));
                 setEditUas(String(r.uas));
                 setLocalCache("firas_cache_rubric", r);
+                if (data.kktp !== undefined || data.kkm !== undefined) {
+                  const val = Number(data.kktp ?? data.kkm);
+                  if (!isNaN(val) && val >= 0 && val <= 100) {
+                    setKktpScore(val);
+                    setKktpInput(String(val));
+                    setLocalCache("firas_cache_kktp", val);
+                  }
+                }
               }
             } catch (e) {
               console.warn("Failed fetching rubric:", e);
             }
+          }
+
+          try {
+            const kktpSnap = await getDoc(doc(db, "config", "kktp_settings"));
+            if (kktpSnap.exists()) {
+              const kktpData = kktpSnap.data();
+              const val = Number(kktpData?.kktp ?? kktpData?.kkm);
+              if (!isNaN(val) && val >= 0 && val <= 100) {
+                setKktpScore(val);
+                setKktpInput(String(val));
+                setLocalCache("firas_cache_kktp", val);
+              }
+            }
+          } catch (e) {
+            console.warn("Failed fetching kktp_settings:", e);
           }
         })(),
 
@@ -2996,6 +3051,8 @@ export default function DashboardTeacher() {
                 tugas: Number(data.tugas) ?? 50,
                 uts: Number(data.uts) ?? 10,
                 uas: Number(data.uas) ?? 20,
+                ...(data.kktp !== undefined ? { kktp: Number(data.kktp) } : {}),
+                ...(data.kkm !== undefined ? { kkm: Number(data.kkm) } : {}),
               };
               setRubric(r);
               setEditKehadiran(String(r.kehadiran));
@@ -3003,6 +3060,14 @@ export default function DashboardTeacher() {
               setEditUts(String(r.uts));
               setEditUas(String(r.uas));
               setLocalCache("firas_cache_rubric", r);
+              if (data.kktp !== undefined || data.kkm !== undefined) {
+                const val = Number(data.kktp ?? data.kkm);
+                if (!isNaN(val) && val >= 0 && val <= 100) {
+                  setKktpScore(val);
+                  setKktpInput(String(val));
+                  setLocalCache("firas_cache_kktp", val);
+                }
+              }
             }
           },
           (err) => {
@@ -3077,6 +3142,8 @@ export default function DashboardTeacher() {
         tugas: t,
         uts: utsVal,
         uas: uasVal,
+        kktp: kktpScore,
+        kkm: kktpScore,
         updatedAt: new Date().toISOString()
       };
       await setDoc(doc(db, "config", "grading_rubric"), newRubric, { merge: true });
@@ -3100,6 +3167,76 @@ export default function DashboardTeacher() {
       showAlert("Gagal", "Terjadi kesalahan saat menyimpan rubrik ke cloud: " + (error.message || error), "danger");
     } finally {
       setIsSavingRubric(false);
+    }
+  };
+
+  const handleSaveKktp = async () => {
+    const trimmed = String(kktpInput).trim();
+    const parsed = Number(trimmed);
+    if (!trimmed || isNaN(parsed) || parsed < 0 || parsed > 100) {
+      showAlert("Validasi", "Nilai KKTP / KKM harus berupa angka antara 0 sampai 100.", "danger");
+      return;
+    }
+
+    const normalizedVal = Math.round(parsed);
+    setIsSavingKktp(true);
+    try {
+      const updatedAt = new Date().toISOString();
+      const kktpPayload = {
+        kktp: normalizedVal,
+        kkm: normalizedVal,
+        updatedAt,
+      };
+
+      setKktpScore(normalizedVal);
+      setKktpInput(String(normalizedVal));
+      setLocalCache("firas_cache_kktp", normalizedVal);
+
+      const updatedRubric = {
+        ...rubric,
+        kktp: normalizedVal,
+        kkm: normalizedVal,
+        updatedAt,
+      };
+      setRubric(updatedRubric);
+      setLocalCache("firas_cache_rubric", updatedRubric);
+
+      await Promise.allSettled([
+        setDoc(doc(db, "config", "kktp_settings"), kktpPayload, { merge: true }),
+        setDoc(doc(db, "config", "grading_rubric"), kktpPayload, { merge: true }),
+      ]);
+
+      if (isSupabaseConfigured && supabase) {
+        try {
+          await Promise.allSettled([
+            supabase.from("app_collections").upsert({
+              id: "config_kktp_settings",
+              collection_name: "config",
+              doc_id: "kktp_settings",
+              data: kktpPayload,
+              updated_at: updatedAt,
+            }),
+            supabase.from("app_collections").upsert({
+              id: "config_grading_rubric",
+              collection_name: "config",
+              doc_id: "grading_rubric",
+              data: updatedRubric,
+              updated_at: updatedAt,
+            }),
+          ]);
+        } catch (_) {}
+      }
+
+      showAlert(
+        "Berhasil",
+        `Nilai KKTP / KKM berhasil disimpan di angka ${normalizedVal}. Nilai >= ${normalizedVal} berstatus Tuntas (Hijau) dan < ${normalizedVal} Belum Tuntas (Merah).`,
+        "alert"
+      );
+    } catch (error: any) {
+      console.warn("Gagal menyimpan KKTP:", error);
+      showAlert("Gagal", "Terjadi kesalahan saat menyimpan nilai KKTP / KKM: " + (error.message || error), "danger");
+    } finally {
+      setIsSavingKktp(false);
     }
   };
 
@@ -5156,6 +5293,7 @@ export default function DashboardTeacher() {
       gradeItems: studentGrades,
       ipk,
       nilaiRapor,
+      kkm: kktpScore,
       subjectName: userSettings.subjectName,
     });
 
@@ -5286,7 +5424,7 @@ export default function DashboardTeacher() {
           nilaiUas: data.nilaiUas,
         },
         finalRaporScore: data.finalRaporScore,
-        kkm: 75,
+        kkm: kktpScore,
       });
     } catch (err: any) {
       showAlert("Gagal", `Gagal mengunduh rapor siswa: ${err.message || err}`, "danger");
@@ -6740,10 +6878,16 @@ export default function DashboardTeacher() {
       });
 
       const rawNilaiRapor = calculateNilaiRapor(stu);
-      const nilaiRapor =
-        rawNilaiRapor !== undefined && rawNilaiRapor !== null && !isNaN(rawNilaiRapor)
-          ? rawNilaiRapor
-          : "-";
+      const hasNilaiRapor =
+        rawNilaiRapor !== undefined && rawNilaiRapor !== null && !isNaN(rawNilaiRapor);
+      const nilaiRapor = hasNilaiRapor ? rawNilaiRapor : "-";
+
+      const isSemesterGenap = String(userSettings?.semester || "")
+        .toLowerCase()
+        .includes("genap");
+      const maxErapor = isSemesterGenap ? 91 : 90;
+      const nilaiErapor = hasNilaiRapor ? Math.min(Number(rawNilaiRapor), maxErapor) : "-";
+      const isTuntas = nilaiErapor !== "-" && Number(nilaiErapor) >= kktpScore;
 
       return {
         nisn: stu.nisn || "-",
@@ -6752,6 +6896,8 @@ export default function DashboardTeacher() {
         kelasClean: cleanClassName(stu.kelas || "-"),
         presenceScore,
         nilaiRapor,
+        nilaiErapor,
+        isTuntas,
         gradeValues,
         missingCount,
         totalApplicable,
@@ -6777,6 +6923,8 @@ export default function DashboardTeacher() {
     submissionsLookupMap,
     editedRekapGrades,
     calculateNilaiRapor,
+    userSettings?.semester,
+    kktpScore,
   ]);
 
   const handleDownloadExcel = async (exportMode: 'all' | 'complete' | 'incomplete' = 'all') => {
@@ -6795,6 +6943,11 @@ export default function DashboardTeacher() {
         rawDoc: c.rawDoc || c,
       }));
 
+      const isSemesterGenap = String(userSettings?.semester || "")
+        .toLowerCase()
+        .includes("genap");
+      const maxErapor = isSemesterGenap ? 91 : 90;
+
       const headers = [
         "No",
         "NIS",
@@ -6803,13 +6956,17 @@ export default function DashboardTeacher() {
         "Status Kelengkapan",
         "Nilai Kehadiran",
         ...sortedEvaluations.map((e) => e.title),
-        "Nilai Rapor"
+        "Nilai Rapor Murni",
+        "Nilai Erapor",
+        "Status Ketuntasan"
       ];
 
       const endColIndex = Math.max(8, headers.length);
       const namaSiswaColIndex = 3;
       const statusKelengkapanColIndex = 5;
-      const nilaiRaporColIndex = headers.length;
+      const nilaiRaporMurniColIndex = headers.length - 2;
+      const nilaiEraporColIndex = headers.length - 1;
+      const statusKetuntasanColIndex = headers.length;
 
       // 1. Header Instansi: SMA NEGERI 1 CILILIN (Font: Times New Roman, Size: 16, Bold)
       worksheet.mergeCells(1, 1, 2, endColIndex);
@@ -6865,11 +7022,12 @@ export default function DashboardTeacher() {
       headerRow.height = 42;
       
       headerRow.eachCell((cell, colNumber) => {
-        const isNilaiRapor = colNumber === nilaiRaporColIndex;
+        const isNilaiRaporHeader =
+          colNumber === nilaiRaporMurniColIndex || colNumber === nilaiEraporColIndex;
         cell.font = {
           name: "Times New Roman",
           bold: true,
-          size: isNilaiRapor ? 16 : 12,
+          size: isNilaiRaporHeader ? 14 : 12,
         };
         cell.alignment = {
           horizontal: 'center',
@@ -7007,7 +7165,12 @@ export default function DashboardTeacher() {
         });
 
         const rawNilaiRapor = calculateNilaiRapor(stu);
-        const nilaiRapor = rawNilaiRapor !== undefined && rawNilaiRapor !== null && !isNaN(rawNilaiRapor) ? rawNilaiRapor : "-";
+        const hasNilaiRapor =
+          rawNilaiRapor !== undefined && rawNilaiRapor !== null && !isNaN(rawNilaiRapor);
+        const nilaiRaporMurni = hasNilaiRapor ? rawNilaiRapor : "-";
+        const nilaiErapor = hasNilaiRapor ? Math.min(Number(rawNilaiRapor), maxErapor) : "-";
+        const isTuntasKetuntasan = nilaiErapor !== "-" && Number(nilaiErapor) >= kktpScore;
+        const statusKetuntasanLabel = isTuntasKetuntasan ? "Tuntas" : "Belum Tuntas";
 
         const studentKelasClean = cleanClassName(stu.kelas || "-");
 
@@ -7019,13 +7182,17 @@ export default function DashboardTeacher() {
           statusKelengkapanLabel,
           presenceScore,
           ...gradesCols,
-          nilaiRapor,
+          nilaiRaporMurni,
+          nilaiErapor,
+          statusKetuntasanLabel,
         ];
 
         currentRow.eachCell({ includeEmpty: true }, (cell, colNumber) => {
-          const isNilaiRapor = colNumber === nilaiRaporColIndex;
+          const isNilaiRapor =
+            colNumber === nilaiRaporMurniColIndex || colNumber === nilaiEraporColIndex;
           const isNamaSiswa = colNumber === namaSiswaColIndex;
           const isStatusKelengkapan = colNumber === statusKelengkapanColIndex;
+          const isStatusKetuntasan = colNumber === statusKetuntasanColIndex;
           const isCellEmptyOrDash =
             cell.value === "-" ||
             cell.value === "" ||
@@ -7049,7 +7216,33 @@ export default function DashboardTeacher() {
 
           const fontSize = isNilaiRapor ? 16 : 12;
 
-          if (isStatusKelengkapan) {
+          if (isStatusKetuntasan) {
+            if (isTuntasKetuntasan) {
+              cell.fill = {
+                type: 'pattern',
+                pattern: 'solid',
+                fgColor: { argb: 'FFE6F4EA' }, // Hijau lembut
+              };
+              cell.font = {
+                name: 'Times New Roman',
+                size: 12,
+                bold: true,
+                color: { argb: 'FF137333' }, // Teks hijau pekat
+              };
+            } else {
+              cell.fill = {
+                type: 'pattern',
+                pattern: 'solid',
+                fgColor: { argb: 'FFFFC7CE' }, // Merah lembut
+              };
+              cell.font = {
+                name: 'Times New Roman',
+                size: 12,
+                bold: true,
+                color: { argb: 'FF9C0006' }, // Teks merah pekat
+              };
+            }
+          } else if (isStatusKelengkapan) {
             if (missingCount === 0) {
               cell.fill = {
                 type: 'pattern',
@@ -7107,7 +7300,9 @@ export default function DashboardTeacher() {
         { width: 22 },                       // Status Kelengkapan
         { width: 16 },                       // Nilai Kehadiran
         ...sortedEvaluations.map(() => ({ width: 16 })),
-        { width: 16 }                        // Nilai Rapor (Font 16)
+        { width: 18 },                       // Nilai Rapor Murni
+        { width: 16 },                       // Nilai Erapor
+        { width: 18 },                       // Status Ketuntasan
       ];
       worksheet.columns = colWidths;
 
@@ -11851,6 +12046,76 @@ export default function DashboardTeacher() {
                             )}
                           </div>
 
+                          {/* Pengaturan Nilai KKTP / KKM Card */}
+                          <div className="bg-white rounded-[2.5rem] shadow-lg shadow-slate-100/90 p-6 md:p-8 border border-slate-100">
+                            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+                              <div className="flex items-start sm:items-center gap-3.5">
+                                <div className="w-11 h-11 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-600 shrink-0 shadow-xs">
+                                  <Award className="w-5 h-5" />
+                                </div>
+                                <div>
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <h3 className="text-base sm:text-lg font-bold text-slate-950">
+                                      Standar Ketuntasan (KKTP / KKM)
+                                    </h3>
+                                    <span className="px-2.5 py-0.5 rounded-lg bg-slate-900 text-white text-[10px] font-black uppercase tracking-wider">
+                                      Aktif: {kktpScore}
+                                    </span>
+                                  </div>
+                                  <p className="text-xs text-slate-500 font-medium mt-0.5">
+                                    Tentukan batas nilai minimal ketuntasan siswa pada Nilai Rapor & Dashboard Siswa.
+                                  </p>
+                                  <div className="flex flex-wrap items-center gap-2 mt-2">
+                                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-bold">
+                                      <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+                                      Nilai &ge; {kktpScore} : Tuntas (Hijau)
+                                    </span>
+                                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-bold">
+                                      <span className="w-2 h-2 rounded-full bg-rose-500"></span>
+                                      Nilai &lt; {kktpScore} : Belum Tuntas (Merah)
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 shrink-0 bg-slate-50 p-3.5 rounded-2xl border border-slate-200/80">
+                                <div className="flex items-center gap-2.5">
+                                  <label
+                                    htmlFor="teacher-kktp-input"
+                                    className="text-[11px] font-black uppercase tracking-wider text-slate-600 whitespace-nowrap"
+                                  >
+                                    Nilai KKTP / KKM
+                                  </label>
+                                  <input
+                                    id="teacher-kktp-input"
+                                    type="number"
+                                    min={0}
+                                    max={100}
+                                    value={kktpInput}
+                                    onChange={(e) => setKktpInput(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") {
+                                        e.preventDefault();
+                                        handleSaveKktp();
+                                      }
+                                    }}
+                                    placeholder="0-100"
+                                    className="w-24 h-11 rounded-xl border-2 border-slate-300 bg-white px-3 text-center text-base font-mono font-black text-slate-950 outline-none focus:border-[#85cc00] focus:ring-2 focus:ring-[#85cc00]/20 transition-all"
+                                  />
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={handleSaveKktp}
+                                  disabled={isSavingKktp}
+                                  className="h-11 px-5 bg-[#85cc00] hover:brightness-105 text-slate-950 rounded-xl text-xs font-black uppercase tracking-wider transition-all active:scale-95 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-2 shadow-sm whitespace-nowrap"
+                                >
+                                  <Save className="w-4 h-4 shrink-0" />
+                                  <span>{isSavingKktp ? "Menyimpan..." : "Simpan Nilai"}</span>
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+
                           <div className="bg-white rounded-[2.5rem] shadow-xl shadow-slate-200/50 p-4 sm:p-6 overflow-hidden">
                              <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-5 mb-6 p-4 sm:p-6 bg-slate-50/90 rounded-2xl sm:rounded-3xl">
                                {/* Left Controls: Class filter and Student search */}
@@ -12152,14 +12417,33 @@ export default function DashboardTeacher() {
                                           </button>
                                         </>
                                       ) : (
+                                          <button
+                                            onClick={() => setIsEditingRekapTable(true)}
+                                            className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black uppercase tracking-wider rounded-xl flex items-center gap-2 transition-all cursor-pointer shadow-lg active:scale-95"
+                                          >
+                                            <Edit className="w-4 h-4"/>
+                                            <span>Edit Nilai</span>
+                                          </button>
+                                        )}
+                                      <div className="flex items-center gap-1.5 bg-slate-800 border border-slate-700 rounded-xl px-2.5 py-1.5">
+                                        <span className="text-[10px] font-black uppercase tracking-wider text-slate-300 whitespace-nowrap">KKTP:</span>
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          max={100}
+                                          value={kktpInput}
+                                          onChange={(e) => setKktpInput(e.target.value)}
+                                          className="w-14 h-7 rounded-lg bg-slate-900 border border-slate-600 text-center text-xs font-mono font-black text-white outline-none focus:border-[#85cc00]"
+                                        />
                                         <button
-                                          onClick={() => setIsEditingRekapTable(true)}
-                                          className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black uppercase tracking-wider rounded-xl flex items-center gap-2 transition-all cursor-pointer shadow-lg active:scale-95"
+                                          type="button"
+                                          onClick={handleSaveKktp}
+                                          disabled={isSavingKktp}
+                                          className="h-7 px-2.5 bg-[#85cc00] hover:brightness-110 text-slate-950 text-[10px] font-black uppercase tracking-wider rounded-lg transition-all cursor-pointer disabled:opacity-50"
                                         >
-                                          <Edit className="w-4 h-4"/>
-                                          <span>Edit Nilai</span>
+                                          {isSavingKktp ? "..." : "Simpan"}
                                         </button>
-                                      )}
+                                      </div>
                                      <button
                                        onClick={() => setIsFullScreenRekap(false)}
                                        className="px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-black uppercase tracking-wider rounded-xl flex items-center gap-2 transition-all cursor-pointer shadow-xl ring-2 ring-rose-400/50 hover:scale-105 active:scale-95"
@@ -12402,7 +12686,7 @@ export default function DashboardTeacher() {
                                                <td className={`px-4 ${isCompactRowRekap ? "py-1 text-xs" : "py-4 text-sm"} text-center whitespace-nowrap bg-white border border-black text-slate-900 font-bold`}>
                                                  {(() => {
                                                    const roundedFinal = calculateNilaiRapor(stu);
-                                                   const isPassed = roundedFinal >= 75;
+                                                   const isPassed = roundedFinal >= kktpScore;
                                                    const statusColor = isPassed
                                                      ? "text-emerald-700 bg-emerald-50 border-emerald-200"
                                                      : "text-rose-700 bg-rose-50 border-rose-200";
@@ -12666,7 +12950,7 @@ export default function DashboardTeacher() {
                                            <td className={`px-4 ${isCompactRowRekap ? "py-1 text-xs" : "py-4 text-sm"} text-center whitespace-nowrap bg-white border border-black text-slate-900 font-bold`}>
                                              {(() => {
                                                const roundedFinal = calculateNilaiRapor(stu);
-                                               const isPassed = roundedFinal >= 75;
+                                               const isPassed = roundedFinal >= kktpScore;
                                                const statusColor = isPassed
                                                  ? "text-emerald-700 bg-emerald-50 border-emerald-200"
                                                  : "text-rose-700 bg-rose-50 border-rose-200";
@@ -18115,6 +18399,8 @@ export default function DashboardTeacher() {
         initialMode={excelPreviewModal.mode}
         schoolName={String((userSettings as any)?.schoolName || "SMA Negeri 1 Cililin")}
         subjectName={String(userSettings?.subjectName || "Informatika")}
+        semester={String(userSettings?.semester || "Ganjil")}
+        kktpScore={kktpScore}
         selectedClassFilter={selectedClassFilter}
         evaluations={excelPreviewData.evaluations}
         allRows={excelPreviewData.allRows}
