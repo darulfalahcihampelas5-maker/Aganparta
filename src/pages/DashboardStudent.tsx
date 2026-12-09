@@ -1307,6 +1307,41 @@ export default function DashboardStudent() {
     return latestMerged;
   };
 
+  const latestQuoteUpdatedAtRef = useRef<number>(0);
+
+  const applyQuoteCandidate = (quoteText: string, updatedAtRaw?: any) => {
+    const clean = String(quoteText || "").trim();
+    if (!clean) return;
+    const ts = updatedAtRaw ? new Date(updatedAtRaw).getTime() : 0;
+    if (ts > 0 && latestQuoteUpdatedAtRef.current > 0 && ts < latestQuoteUpdatedAtRef.current) {
+      return;
+    }
+    if (ts > latestQuoteUpdatedAtRef.current) {
+      latestQuoteUpdatedAtRef.current = ts;
+    }
+    setMotivationalQuote(clean);
+    setLocalCache("firas_cache_motivational_quote", clean);
+  };
+
+  const fetchLatestMotivationalQuote = async () => {
+    try {
+      const snap = await getDoc(doc(db, "config", "motivational_quote"));
+      const directQuote = snap && snap.exists() ? String(snap.data()?.quote || "").trim() : "";
+      if (directQuote) {
+        applyQuoteCandidate(directQuote, snap.data()?.updatedAt);
+        return directQuote;
+      }
+      const profSnap = await getDoc(doc(db, "config", "teacher_profile")).catch(() => null);
+      const fallbackQuote =
+        profSnap && profSnap.exists() ? String(profSnap.data()?.motivationalQuote || "").trim() : "";
+      if (fallbackQuote) {
+        applyQuoteCandidate(fallbackQuote, profSnap.data()?.updatedAt);
+        return fallbackQuote;
+      }
+    } catch (_) {}
+    return null;
+  };
+
   useEffect(() => {
     let isMounted = true;
     const applyTeacherProfile = (d: any) => {
@@ -1322,6 +1357,9 @@ export default function DashboardStudent() {
           localStorage.removeItem("sipinter_teacher_photo_cache");
         } catch (_) {}
       }
+      if (typeof d.motivationalQuote === "string" && d.motivationalQuote.trim()) {
+        applyQuoteCandidate(d.motivationalQuote, d.updatedAt);
+      }
       mergeTeacherSettingsPatch(d);
     };
 
@@ -1329,30 +1367,53 @@ export default function DashboardStudent() {
     const cachedQuote = getLocalCache<string>(quoteCacheKey, 6 * 60 * 60 * 1000);
     if (cachedQuote) {
       setMotivationalQuote(cachedQuote);
-    } else {
-      const docRef = doc(db, "config", "motivational_quote");
-      getDoc(docRef).then((snap: any) => {
-        if (isMounted && snap && snap.exists() && snap.data()?.quote) {
-          setMotivationalQuote(snap.data().quote);
-          setLocalCache(quoteCacheKey, snap.data().quote);
-        }
-      }).catch(() => {});
     }
+    // Always fetch fresh motivational quote from server so teacher edits appear immediately
+    void fetchLatestMotivationalQuote();
 
     const profileCacheKey = "firas_cache_teacher_profile_settings";
     const cachedProfile = getLocalCache<any>(profileCacheKey, 60 * 60 * 1000);
     if (cachedProfile) {
       applyTeacherProfile(cachedProfile);
-    } else {
-      void fetchLatestTeacherProfileSettings().then((merged) => {
-        if (isMounted && merged) {
-          setLocalCache(profileCacheKey, merged);
-        }
-      });
+    }
+    // Revalidate teacher profile & academic period in background
+    void fetchLatestTeacherProfileSettings().then((merged) => {
+      if (isMounted && merged) {
+        setLocalCache(profileCacheKey, merged);
+      }
+    });
+
+    const handleWindowFocus = () => {
+      void fetchLatestMotivationalQuote();
+    };
+    window.addEventListener("focus", handleWindowFocus);
+
+    let unsubQuote = () => {};
+    let isFirstQuoteSnap = true;
+    if (!isFirebaseQuotaExhausted()) {
+      try {
+        unsubQuote = onSnapshot(
+          doc(db, "config", "motivational_quote"),
+          (snap) => {
+            if (!isMounted) return;
+            if (isFirstQuoteSnap) {
+              isFirstQuoteSnap = false;
+              if (snap.metadata?.fromCache) return;
+            }
+            const liveQuote = snap.exists() ? String(snap.data()?.quote || "").trim() : "";
+            if (liveQuote) {
+              applyQuoteCandidate(liveQuote, snap.data()?.updatedAt);
+            }
+          },
+          () => {}
+        );
+      } catch (_) {}
     }
 
     return () => {
       isMounted = false;
+      window.removeEventListener("focus", handleWindowFocus);
+      unsubQuote();
     };
   }, []);
 
@@ -3319,10 +3380,12 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
     }
   }, [activeExam, examResult]);
 
-  const fetchAnnouncements = async () => {
+  const fetchAnnouncements = async (bypassCache = false) => {
     const cacheKey = `firas_cache_announcements_${student?.nisn || 'guest'}`;
-    const cached = getLocalCache<any[]>(cacheKey, 4 * 60 * 60 * 1000);
-    if (cached) return cached;
+    if (!bypassCache) {
+      const cached = getLocalCache<any[]>(cacheKey, 5 * 60 * 1000);
+      if (cached) return cached;
+    }
 
     try {
       const snapshot = await getDocs(query(collection(db, "announcements")));
@@ -3342,9 +3405,48 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
 
   const { data: announcementsList = EMPTY_ARRAY, error: errAnnouncements, mutate: mutateAnnouncements } = useSWR(
     student ? 'announcements' : null,
-    fetchAnnouncements,
-    { refreshInterval: 0, revalidateOnFocus: false }
+    () => fetchAnnouncements(false),
+    { refreshInterval: 0, revalidateOnFocus: true }
   );
+
+  // Background revalidation + real-time sync for announcements so teacher posts show promptly
+  useEffect(() => {
+    if (!student) return;
+    let active = true;
+    void fetchAnnouncements(true).then((fresh) => {
+      if (active && Array.isArray(fresh)) {
+        void mutateAnnouncements(fresh, { revalidate: false });
+      }
+    });
+
+    let unsubAnn = () => {};
+    let isFirstAnnSnap = true;
+    if (!isFirebaseQuotaExhausted()) {
+      try {
+        unsubAnn = onSnapshot(
+          collection(db, "announcements"),
+          () => {
+            if (!active) return;
+            if (isFirstAnnSnap) {
+              isFirstAnnSnap = false;
+              return;
+            }
+            void fetchAnnouncements(true).then((fresh) => {
+              if (active && Array.isArray(fresh)) {
+                void mutateAnnouncements(fresh, { revalidate: false });
+              }
+            });
+          },
+          () => {}
+        );
+      } catch (_) {}
+    }
+
+    return () => {
+      active = false;
+      unsubAnn();
+    };
+  }, [student?.nisn]);
 
   const fetchAssignments = async () => {
     const cacheKey = `firas_cache_assignments_v2_${student?.nisn || 'guest'}`;
@@ -4038,7 +4140,9 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
         clearStudentCaches(student.nisn, student?.kelas);
       }
       await Promise.allSettled([
-        mutateAnnouncements(),
+        mutateAnnouncements(() => fetchAnnouncements(true), { revalidate: false }),
+        fetchLatestMotivationalQuote(),
+        fetchLatestTeacherProfileSettings(),
         mutateAssignments(),
         mutateSubmissions(),
         mutateFinalGrades(),
@@ -4610,7 +4714,7 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
   const dashboardAnnouncements = useMemo(() => {
     if (!student) return EMPTY_ARRAY;
     return announcementsList.filter(ann => 
-      (ann.kelasRef === student?.kelas || ann.kelasRef === "SEMUA_KELAS") &&
+      (isClassMatch(ann.kelasRef || "", student?.kelas || "") || ann.kelasRef === "SEMUA_KELAS") &&
       !readAnnIds.includes(ann.id)
     );
   }, [announcementsList, student, readAnnIds]);
@@ -5367,7 +5471,7 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
   useEffect(() => {
     if (isSchoolInfoOpen && announcementsList.length > 0 && student?.nisn) {
       const allIds = announcementsList
-        .filter((ann: any) => ann.kelasRef === student?.kelas || ann.kelasRef === "SEMUA_KELAS")
+        .filter((ann: any) => isClassMatch(ann.kelasRef || "", student?.kelas || "") || ann.kelasRef === "SEMUA_KELAS")
         .map((ann: any) => ann.id);
       const newRead = Array.from(new Set([...readAnnIds, ...allIds]));
       if (newRead.length > readAnnIds.length) {
@@ -5605,7 +5709,7 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
     };
 
     const studentAnns = (announcementsList || [])
-      .filter((ann: any) => ann.kelasRef === student.kelas || ann.kelasRef === "SEMUA_KELAS")
+      .filter((ann: any) => isClassMatch(ann.kelasRef || "", student?.kelas || "") || ann.kelasRef === "SEMUA_KELAS")
       .sort((a: any, b: any) => {
         const ta = parseSafeDate(a.publishDate || a.createdAt)?.getTime() || 0;
         const tb = parseSafeDate(b.publishDate || b.createdAt)?.getTime() || 0;
@@ -11950,7 +12054,7 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                 {(() => {
                   // Merge announcements and attendance records into a single chat feed sorted by date (newest first)
                   const studentAnnouncements = (announcementsList || [])
-                    .filter((ann: any) => ann.kelasRef === student?.kelas || ann.kelasRef === "SEMUA_KELAS")
+                    .filter((ann: any) => isClassMatch(ann.kelasRef || "", student?.kelas || "") || ann.kelasRef === "SEMUA_KELAS")
                     .map((ann: any) => ({
                       type: "announcement",
                       id: ann.id,

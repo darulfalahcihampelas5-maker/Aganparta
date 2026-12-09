@@ -360,6 +360,15 @@ export function clearStudentCaches(nisn?: string, kelas?: string): void {
         return false;
       }
       if (!nisn && !kelas) return true;
+      if (
+        key === "firas_cache_motivational_quote" ||
+        key === "firas_cache_teacher_profile_settings" ||
+        key === "firas_cache_submission_deadline" ||
+        key === "firas_cache_kktp" ||
+        key.startsWith("firas_cache_announcements")
+      ) {
+        return true;
+      }
       return key.startsWith("firestore_") || Boolean(nisn && key.includes(nisn)) || Boolean(kelas && key.includes(kelas));
     };
 

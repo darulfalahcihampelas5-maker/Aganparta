@@ -327,7 +327,12 @@ export default function DashboardTeacher() {
   const [isInlineSaving, setIsInlineSaving] = useState<string | null>(null);
 
   // States and Handlers for Motivational Quote
-  const [motivationalQuoteInput, setMotivationalQuoteInput] = useState("");
+  const [motivationalQuoteInput, setMotivationalQuoteInput] = useState(() => {
+    return (
+      getLocalCache<string>("firas_cache_motivational_quote", 7 * 24 * 60 * 60 * 1000) ||
+      ""
+    );
+  });
   const [isSavingQuote, setIsSavingQuote] = useState(false);
   const [quoteSaveSuccess, setQuoteSaveSuccess] = useState(false);
 
@@ -337,16 +342,30 @@ export default function DashboardTeacher() {
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
 
-    const docRef = doc(db, "config", "motivational_quote");
-    getDoc(docRef).then((snap: any) => {
-      if (snap && snap.exists() && snap.data()?.quote) {
-        setMotivationalQuoteInput(snap.data().quote);
-      } else {
-        setMotivationalQuoteInput("Sukses adalah hasil dari persiapan, kerja keras, dan belajar dari kegagalan.");
+    const loadMotivationalQuote = async () => {
+      const defaultQuote = "Sukses adalah hasil dari persiapan, kerja keras, dan belajar dari kegagalan.";
+      try {
+        const snap = await getDoc(doc(db, "config", "motivational_quote"));
+        const directQuote = snap && snap.exists() ? String(snap.data()?.quote || "").trim() : "";
+        if (directQuote) {
+          setMotivationalQuoteInput(directQuote);
+          setLocalCache("firas_cache_motivational_quote", directQuote);
+          return;
+        }
+        const profSnap = await getDoc(doc(db, "config", "teacher_profile")).catch(() => null);
+        const fallbackQuote =
+          profSnap && profSnap.exists() ? String(profSnap.data()?.motivationalQuote || "").trim() : "";
+        if (fallbackQuote) {
+          setMotivationalQuoteInput(fallbackQuote);
+          setLocalCache("firas_cache_motivational_quote", fallbackQuote);
+          return;
+        }
+        setMotivationalQuoteInput((prev) => prev || defaultQuote);
+      } catch {
+        setMotivationalQuoteInput((prev) => prev || defaultQuote);
       }
-    }).catch(() => {
-      setMotivationalQuoteInput("Sukses adalah hasil dari persiapan, kerja keras, dan belajar dari kegagalan.");
-    });
+    };
+    void loadMotivationalQuote();
 
     return () => {
       window.removeEventListener('online', handleOnline);
@@ -543,18 +562,37 @@ export default function DashboardTeacher() {
   }, []);
 
   const handleSaveMotivationalQuote = async () => {
-    if (!motivationalQuoteInput.trim()) return;
+    const trimmedQuote = motivationalQuoteInput.trim();
+    if (!trimmedQuote) return;
     setIsSavingQuote(true);
     try {
-      await setDoc(doc(db, "config", "motivational_quote"), {
-        quote: motivationalQuoteInput.trim(),
-        updatedAt: new Date().toISOString(),
-        updatedBy: user?.email || "Pak Agan"
-      });
+      const updatedAt = new Date().toISOString();
+      const updatedBy = user?.email || "Pak Agan";
+      await Promise.all([
+        setDoc(doc(db, "config", "motivational_quote"), {
+          quote: trimmedQuote,
+          updatedAt,
+          updatedBy,
+        }),
+        setDoc(
+          doc(db, "config", "teacher_profile"),
+          {
+            motivationalQuote: trimmedQuote,
+            updatedAt,
+          },
+          { merge: true }
+        ),
+      ]);
+      setLocalCache("firas_cache_motivational_quote", trimmedQuote);
       setQuoteSaveSuccess(true);
       setTimeout(() => setQuoteSaveSuccess(false), 3000);
-    } catch (err) {
+    } catch (err: any) {
       console.warn("Gagal menyimpan quote motivasi:", err);
+      showAlert(
+        "Gagal Menyimpan",
+        "Kalimat motivasi belum berhasil disimpan ke server. Pastikan koneksi stabil lalu coba lagi.",
+        "danger"
+      );
     } finally {
       setIsSavingQuote(false);
     }
@@ -8699,8 +8737,8 @@ export default function DashboardTeacher() {
         isEditing ? "Pengumuman berhasil diperbarui." : "Pengumuman berhasil diterbitkan.",
         "alert"
       );
-      localStorage.removeItem("firas_cache_announcements");
-      fetchTeacherData(false);
+      await removePersistentCache("firas_cache_announcements");
+      fetchTeacherData(true);
     } catch (error) {
       console.warn(error);
       showAlert("Gagal", editingAnnouncementId ? "Gagal memperbarui pengumuman." : "Gagal menerbitkan pengumuman.", "danger");
@@ -8721,8 +8759,8 @@ export default function DashboardTeacher() {
             handleCancelEditAnnouncement();
           }
           showAlert("Berhasil", "Pengumuman telah dihapus.", "alert");
-          localStorage.removeItem("firas_cache_announcements");
-          fetchTeacherData(false);
+          await removePersistentCache("firas_cache_announcements");
+          fetchTeacherData(true);
         } catch (error) {
           handleFirestoreError(error, OperationType.DELETE, `announcements/${id}`);
         }
