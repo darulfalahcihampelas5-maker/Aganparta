@@ -365,6 +365,8 @@ export function clearStudentCaches(nisn?: string, kelas?: string): void {
         key === "firas_cache_teacher_profile_settings" ||
         key === "firas_cache_submission_deadline" ||
         key === "firas_cache_kktp" ||
+        key === "firas_cache_rubric" ||
+        key === "firas_cache_deleted_columns" ||
         key.startsWith("firas_cache_announcements")
       ) {
         return true;

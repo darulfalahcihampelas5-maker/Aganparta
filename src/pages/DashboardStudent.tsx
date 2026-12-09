@@ -18,6 +18,14 @@ import { fetchWithRetry } from "../lib/fetchWithRetry";
 import { Toast } from "../components/Toast";
 import { CuteLoadingScreen, SipinterAvatar } from "../components/CuteLoadingScreen";
 import { getLocalCache, setLocalCache, getPersistentCache, clearStudentCaches } from "../lib/firestoreUtils";
+import {
+  getUnifiedAbsensiStats,
+  computeStudentRaporSummary,
+  pickPreferredGradeRecord,
+  doesSubmissionMatchItem,
+  doesFinalGradeMatchItem,
+  resolveAssignmentScore,
+} from "../lib/raporCalc";
 import { getDisplayCallName } from "../lib/nameUtils";
 import { saveFinalGrade, getExams } from "../lib/supabaseSync";
 import { supabase, isSupabaseConfigured } from "../lib/supabase";
@@ -1093,32 +1101,42 @@ export default function DashboardStudent() {
     updatePresence();
   }, [studentData?.id]);
 
-  useEffect(() => {
+  const fetchStudentAbsensi = async (bypassCache = false) => {
     if (!student?.kelas) return;
-    
-    // Only fetch absensi for student's own class with TTL cache to save 95% reads
     const cacheKey = `firas_cache_absensi_${student.kelas}`;
-    const cached = getLocalCache<any[]>(cacheKey, 12 * 60 * 60 * 1000);
-    if (cached && cached.length > 0) {
-      setAbsensiList(cached);
+    const freshCached = !bypassCache ? getLocalCache<any[]>(cacheKey, 2 * 60 * 1000) : null;
+    if (freshCached && freshCached.length > 0) {
+      setAbsensiList(freshCached);
       return;
     }
 
-    const q = query(collection(db, "absensi"), where("kelasRef", "==", student.kelas));
-    getDocs(q).then((snapshot) => {
+    const staleCached = getLocalCache<any[]>(cacheKey, 24 * 60 * 60 * 1000);
+    if (staleCached && staleCached.length > 0 && absensiList.length === 0) {
+      setAbsensiList(staleCached);
+    }
+
+    try {
+      const snapshot = await getDocs(collection(db, "absensi"));
       const abs: any[] = [];
       snapshot.forEach((docSnap: any) => {
         const d = typeof docSnap.data === "function" ? docSnap.data() : docSnap;
-        abs.push({ id: docSnap.id, ...d });
+        if (isClassMatch(d.kelasRef || d.kelas || "", student.kelas)) {
+          abs.push({ id: docSnap.id, ...d });
+        }
       });
       setAbsensiList(abs);
       if (abs.length > 0) {
         setLocalCache(cacheKey, abs);
       }
-    }).catch((error) => {
-      console.warn('Firestore absensi error:', error.message);
+    } catch (error: any) {
+      console.warn("Firestore absensi error:", error?.message || error);
       dispatchIfQuotaError(error);
-    });
+    }
+  };
+
+  useEffect(() => {
+    if (!student?.kelas) return;
+    void fetchStudentAbsensi(false);
   }, [student?.kelas]);
 
   const [chaptersList, setChaptersList] = useState<any[]>([]);
@@ -1745,28 +1763,25 @@ export default function DashboardStudent() {
     return 75;
   });
 
-  // Fetch Grading Rubric & KKTP from cloud with cache fallback
-  useEffect(() => {
+  const [deletedColumnIds, setDeletedColumnIds] = useState<Set<string>>(() => {
+    try {
+      const cached = getLocalCache<string[]>("firas_cache_deleted_columns", 24 * 60 * 60 * 1000);
+      if (Array.isArray(cached)) return new Set(cached.map(String));
+    } catch (_) {}
+    return new Set<string>();
+  });
+
+  const fetchLatestGradingConfig = async () => {
     const cacheKey = "firas_cache_rubric";
-    const cached = getLocalCache<any>(cacheKey, 24 * 60 * 60 * 1000);
-    if (cached) {
-      setRubric(cached);
-      if (cached.kktp !== undefined || cached.kkm !== undefined) {
-        const val = Number(cached.kktp ?? cached.kkm);
-        if (!isNaN(val) && val >= 0 && val <= 100) setKktpScore(val);
-      }
-    }
+    try {
+      const [rubricSnap, kktpSnap, delColSnap] = await Promise.all([
+        getDoc(doc(db, "config", "grading_rubric")),
+        getDoc(doc(db, "config", "kktp_settings")),
+        getDoc(doc(db, "config", "deleted_columns")),
+      ]);
 
-    const cachedKktp = getLocalCache<number>("firas_cache_kktp", 24 * 60 * 60 * 1000);
-    if (cachedKktp !== null && cachedKktp !== undefined && !isNaN(Number(cachedKktp))) {
-      setKktpScore(Number(cachedKktp));
-    }
-
-    let cancelled = false;
-    getDoc(doc(db, "config", "grading_rubric")).then((docSnap) => {
-      if (cancelled) return;
-      if (docSnap && docSnap.exists()) {
-        const data = docSnap.data();
+      if (rubricSnap && rubricSnap.exists()) {
+        const data = rubricSnap.data();
         const r = {
           kehadiran: Number(data.kehadiran) ?? 20,
           tugas: Number(data.tugas) ?? 50,
@@ -1785,22 +1800,83 @@ export default function DashboardStudent() {
           }
         }
       }
-    }).catch(() => {});
 
-    getDoc(doc(db, "config", "kktp_settings")).then((docSnap) => {
-      if (cancelled) return;
-      if (docSnap && docSnap.exists()) {
-        const data = docSnap.data();
+      if (kktpSnap && kktpSnap.exists()) {
+        const data = kktpSnap.data();
         const val = Number(data?.kktp ?? data?.kkm);
         if (!isNaN(val) && val >= 0 && val <= 100) {
           setKktpScore(val);
           setLocalCache("firas_cache_kktp", val);
         }
       }
-    }).catch(() => {});
+
+      if (delColSnap && delColSnap.exists() && Array.isArray(delColSnap.data()?.ids)) {
+        const ids = delColSnap.data()!.ids.map((v: any) => String(v));
+        setDeletedColumnIds(new Set(ids));
+        setLocalCache("firas_cache_deleted_columns", ids);
+      }
+    } catch (_) {}
+  };
+
+  // Fetch Grading Rubric, KKTP & Deleted Columns from cloud with cache fallback + live listener
+  useEffect(() => {
+    const cacheKey = "firas_cache_rubric";
+    const cached = getLocalCache<any>(cacheKey, 24 * 60 * 60 * 1000);
+    if (cached) {
+      setRubric(cached);
+      if (cached.kktp !== undefined || cached.kkm !== undefined) {
+        const val = Number(cached.kktp ?? cached.kkm);
+        if (!isNaN(val) && val >= 0 && val <= 100) setKktpScore(val);
+      }
+    }
+
+    const cachedKktp = getLocalCache<number>("firas_cache_kktp", 24 * 60 * 60 * 1000);
+    if (cachedKktp !== null && cachedKktp !== undefined && !isNaN(Number(cachedKktp))) {
+      setKktpScore(Number(cachedKktp));
+    }
+
+    void fetchLatestGradingConfig();
+
+    let unsubRubric = () => {};
+    if (!isFirebaseQuotaExhausted()) {
+      try {
+        let isFirstSnap = true;
+        unsubRubric = onSnapshot(
+          doc(db, "config", "grading_rubric"),
+          (snap) => {
+            const first = isFirstSnap;
+            isFirstSnap = false;
+            if (first && snap.metadata?.fromCache && getLocalCache<any>(cacheKey, 24 * 60 * 60 * 1000)) {
+              return;
+            }
+            if (snap.exists()) {
+              const data = snap.data();
+              const r = {
+                kehadiran: Number(data.kehadiran) ?? 20,
+                tugas: Number(data.tugas) ?? 50,
+                uts: Number(data.uts) ?? 10,
+                uas: Number(data.uas) ?? 20,
+                ...(data.kktp !== undefined ? { kktp: Number(data.kktp) } : {}),
+                ...(data.kkm !== undefined ? { kkm: Number(data.kkm) } : {}),
+              };
+              setRubric(r);
+              setLocalCache(cacheKey, r);
+              if (data.kktp !== undefined || data.kkm !== undefined) {
+                const val = Number(data.kktp ?? data.kkm);
+                if (!isNaN(val) && val >= 0 && val <= 100) {
+                  setKktpScore(val);
+                  setLocalCache("firas_cache_kktp", val);
+                }
+              }
+            }
+          },
+          () => {}
+        );
+      } catch (_) {}
+    }
 
     return () => {
-      cancelled = true;
+      unsubRubric();
     };
   }, [activeMenu]);
 
@@ -3448,9 +3524,11 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
     };
   }, [student?.nisn]);
 
+  const bypassStudentCacheRef = useRef(false);
+
   const fetchAssignments = async () => {
     const cacheKey = `firas_cache_assignments_v2_${student?.nisn || 'guest'}`;
-    const cached = getLocalCache<any[]>(cacheKey, 4 * 60 * 60 * 1000);
+    const cached = !bypassStudentCacheRef.current ? getLocalCache<any[]>(cacheKey, 15 * 60 * 1000) : null;
     if (cached && cached.length > 0) return cached;
 
     try {
@@ -3479,15 +3557,15 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
 
   const assignmentsList = useMemo(() => {
     if (!student) return EMPTY_ARRAY;
-    return rawAssignments.filter((assign: any) => isAssignmentForClass(assign, student.kelas));
-  }, [rawAssignments, student]);
+    return rawAssignments.filter((assign: any) => !deletedColumnIds.has(assign.id) && isAssignmentForClass(assign, student.kelas));
+  }, [rawAssignments, student, deletedColumnIds]);
 
   const currentNisn = (student?.nisn || student?.nis || student?.id || "").toString().trim();
 
   const fetchSubmissions = async () => {
     if (!currentNisn) return [];
     const cacheKey = `firas_cache_submissions_${currentNisn}`;
-    const cached = getLocalCache<any[]>(cacheKey, 30 * 60 * 1000);
+    const cached = !bypassStudentCacheRef.current ? getLocalCache<any[]>(cacheKey, 3 * 60 * 1000) : null;
     if (cached) return cached;
 
     try {
@@ -3526,14 +3604,10 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
   );
 
   // Real-time listener for current student's submissions to ensure instantaneous updates
-  const [realtimeSubmissions, setRealtimeSubmissions] = useState<any[] | null>(() => {
-    if (!currentNisn) return null;
-    return getLocalCache<any[]>(`firas_cache_submissions_${currentNisn}`, 24 * 60 * 60 * 1000) || null;
-  });
+  const [realtimeSubmissions, setRealtimeSubmissions] = useState<any[] | null>(null);
 
   useEffect(() => {
     if (!currentNisn || isFirebaseQuotaExhausted()) return;
-    const cacheKey = `firas_cache_submissions_${currentNisn}`;
     const unpadded = currentNisn.replace(/^0+/, "");
     const padded = unpadded.padStart(10, "0");
     const variants = Array.from(new Set([currentNisn, unpadded, padded].filter(Boolean)));
@@ -3542,13 +3616,15 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
       ? query(collection(db, "submissions"), where("nisn", "in", variants))
       : query(collection(db, "submissions"), where("nisn", "==", currentNisn));
 
+    let isFirstSnap = true;
     const unsubscribe = onSnapshot(
       q,
       (snapshot) => {
+        const first = isFirstSnap;
+        isFirstSnap = false;
+        if (first && snapshot.metadata?.fromCache) return;
         const data = snapshot.docs.map((doc: any) => ({ id: doc.id, ...(doc.data() as any) }));
         setRealtimeSubmissions(data);
-        setLocalCache(cacheKey, data);
-        mutateSubmissions(data, false);
       },
       (error) => {
         console.warn("Realtime student submissions snapshot error:", error);
@@ -3557,27 +3633,39 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
     );
 
     return () => unsubscribe();
-  }, [currentNisn, mutateSubmissions]);
+  }, [currentNisn]);
 
   const submissionsList = useMemo(() => {
-    if (realtimeSubmissions && realtimeSubmissions.length > 0) return realtimeSubmissions;
-    if (Array.isArray(rawSubmissionsList) && rawSubmissionsList.length > 0) return rawSubmissionsList;
-    if (currentNisn) {
+    const mergedMap = new Map<string, any>();
+    const addSubs = (items: any[] | null | undefined) => {
+      if (!Array.isArray(items)) return;
+      items.forEach((s) => {
+        if (!s) return;
+        const k = String(s.assignmentId || s.id || "").trim();
+        if (!k) return;
+        mergedMap.set(k, pickPreferredGradeRecord(mergedMap.get(k), s));
+      });
+    };
+
+    const hasFresh =
+      (Array.isArray(rawSubmissionsList) && rawSubmissionsList.length > 0) ||
+      (Array.isArray(realtimeSubmissions) && realtimeSubmissions.length > 0);
+    if (!hasFresh && currentNisn) {
       const cached = getLocalCache<any[]>(`firas_cache_submissions_${currentNisn}`, 24 * 60 * 60 * 1000);
-      if (cached && cached.length > 0) return cached;
+      addSubs(cached);
     }
+    addSubs(rawSubmissionsList);
+    addSubs(realtimeSubmissions);
+    if (mergedMap.size > 0) return Array.from(mergedMap.values());
     return EMPTY_ARRAY;
   }, [realtimeSubmissions, rawSubmissionsList, currentNisn]);
 
-  const [realtimeFinalGrades, setRealtimeFinalGrades] = useState<any[] | null>(() => {
-    if (!currentNisn) return null;
-    return getLocalCache<any[]>(`firas_cache_final_grades_${currentNisn}`, 24 * 60 * 60 * 1000) || null;
-  });
+  const [realtimeFinalGrades, setRealtimeFinalGrades] = useState<any[] | null>(null);
 
   const fetchFinalGrades = async () => {
     if (!currentNisn) return [];
     const cacheKey = `firas_cache_final_grades_${currentNisn}`;
-    const cached = getLocalCache<any[]>(cacheKey, 30 * 60 * 1000);
+    const cached = !bypassStudentCacheRef.current ? getLocalCache<any[]>(cacheKey, 3 * 60 * 1000) : null;
     if (cached && cached.length > 0) return cached;
 
     const rawNisn = currentNisn;
@@ -3595,20 +3683,13 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
         mergedByKey.set(k, g);
         return;
       }
-      const prevScore = prev.nilai ?? prev.score;
-      const nextScore = g.nilai ?? g.score;
-      const prevHasScore = hasValidExamScoreVal(prevScore);
-      const nextHasScore = hasValidExamScoreVal(nextScore);
+      const preferred = pickPreferredGradeRecord(prev, g);
       mergedByKey.set(k, {
-        ...prev,
-        ...g,
+        ...preferred,
         title: g.title || prev.title || g.examTitle || prev.examTitle,
         examTitle: g.examTitle || prev.examTitle || g.title || prev.title,
         bab: g.bab || prev.bab,
         type: g.type || prev.type,
-        gradedAt: g.gradedAt || prev.gradedAt,
-        submittedAt: g.submittedAt || prev.submittedAt,
-        ...(prevHasScore && !nextHasScore ? { nilai: prevScore, score: prevScore } : {}),
       });
     };
 
@@ -3650,7 +3731,6 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
   // Real-time listener for current student's final grades
   useEffect(() => {
     if (!currentNisn || isFirebaseQuotaExhausted()) return;
-    const cacheKey = `firas_cache_final_grades_${currentNisn}`;
     const unpadded = currentNisn.replace(/^0+/, "");
     const padded = unpadded.padStart(10, "0");
     const variants = Array.from(new Set([currentNisn, unpadded, padded].filter(Boolean)));
@@ -3659,13 +3739,15 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
       ? query(collection(db, "final_grades"), where("nisn", "in", variants))
       : query(collection(db, "final_grades"), where("nisn", "==", currentNisn));
 
+    let isFirstSnap = true;
     const unsubscribe = onSnapshot(
       q,
       (snapshot) => {
+        const first = isFirstSnap;
+        isFirstSnap = false;
+        if (first && snapshot.metadata?.fromCache) return;
         const data = snapshot.docs.map((doc: any) => ({ id: doc.id, ...(doc.data() as any) }));
         setRealtimeFinalGrades(data);
-        setLocalCache(cacheKey, data);
-        mutateFinalGrades(data, false);
       },
       (error) => {
         console.warn("Realtime student final_grades snapshot error:", error);
@@ -3674,7 +3756,27 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
     );
 
     return () => unsubscribe();
-  }, [currentNisn, mutateFinalGrades]);
+  }, [currentNisn]);
+
+  // Refresh grades, attendance & rubric silently whenever student opens "nilai-siswa" (max once per 45s)
+  const lastNilaiSyncRef = useRef<number>(0);
+  useEffect(() => {
+    if (activeMenu !== "nilai-siswa" || !student?.nisn) return;
+    const now = Date.now();
+    if (now - lastNilaiSyncRef.current < 45 * 1000) return;
+    lastNilaiSyncRef.current = now;
+    bypassStudentCacheRef.current = true;
+    void Promise.allSettled([
+      fetchStudentAbsensi(true),
+      fetchLatestGradingConfig(),
+      Promise.resolve(mutateAssignments()),
+      Promise.resolve(mutateSubmissions()),
+      Promise.resolve(mutateFinalGrades()),
+      Promise.resolve(mutateExams()),
+    ]).finally(() => {
+      bypassStudentCacheRef.current = false;
+    });
+  }, [activeMenu, student?.nisn]);
 
   // Safari / Apple device resume listener (throttled to prevent quota spikes on tab switching)
   const lastVisibilitySyncRef = useRef<number>(0);
@@ -3682,10 +3784,17 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
     const handleVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         const now = Date.now();
-        if (now - lastVisibilitySyncRef.current < 30 * 60 * 1000) return;
+        if (now - lastVisibilitySyncRef.current < 5 * 60 * 1000) return;
         lastVisibilitySyncRef.current = now;
-        mutateSubmissions();
-        mutateFinalGrades();
+        bypassStudentCacheRef.current = true;
+        void Promise.allSettled([
+          fetchStudentAbsensi(true),
+          fetchLatestGradingConfig(),
+          Promise.resolve(mutateSubmissions()),
+          Promise.resolve(mutateFinalGrades()),
+        ]).finally(() => {
+          bypassStudentCacheRef.current = false;
+        });
       }
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -3702,30 +3811,28 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
       if (!Array.isArray(items)) return;
       items.forEach((item) => {
         if (!item) return;
-        const key = String(item.assignmentId || item.examId || item.id || "").trim();
+        const key = String(item.assignmentId || item.examId || item.alignmentId || item.id || "").trim();
         if (!key) return;
         const prev = mergedMap.get(key);
         if (!prev) {
           mergedMap.set(key, item);
           return;
         }
-        const prevScore = prev.nilai ?? prev.score;
-        const nextScore = item.nilai ?? item.score;
+        const preferred = pickPreferredGradeRecord(prev, item);
         mergedMap.set(key, {
-          ...prev,
-          ...item,
+          ...preferred,
           title: item.title || prev.title || item.examTitle || prev.examTitle,
           examTitle: item.examTitle || prev.examTitle || item.title || prev.title,
           bab: item.bab || prev.bab,
           type: item.type || prev.type,
-          ...(hasValidExamScoreVal(prevScore) && !hasValidExamScoreVal(nextScore)
-            ? { nilai: prevScore, score: prevScore }
-            : {}),
         });
       });
     };
 
-    if (currentNisn) {
+    const hasFresh =
+      (Array.isArray(rawFinalGradesList) && rawFinalGradesList.length > 0) ||
+      (Array.isArray(realtimeFinalGrades) && realtimeFinalGrades.length > 0);
+    if (!hasFresh && currentNisn) {
       const cached = getLocalCache<any[]>(`firas_cache_final_grades_${currentNisn}`, 24 * 60 * 60 * 1000);
       addList(cached);
     }
@@ -4034,7 +4141,7 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
 
   const fetchExams = async () => {
     const cacheKey = `firas_cache_exams_v2_${student?.nisn || 'guest'}`;
-    const cached = getLocalCache<any[]>(cacheKey, 60 * 60 * 1000);
+    const cached = !bypassStudentCacheRef.current ? getLocalCache<any[]>(cacheKey, 15 * 60 * 1000) : null;
     if (cached && cached.length > 0) return cached;
 
     try {
@@ -4088,12 +4195,17 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
   const runSyncData = async (isAuto = false) => {
     if (isSyncingData) return;
     setIsSyncingData(true);
+    bypassStudentCacheRef.current = !isAuto;
     try {
       // Only clear caches on explicit manual sync, never automatically on page load
       if (!isAuto && student?.nisn) {
         clearStudentCaches(student.nisn, student?.kelas);
       }
-      const syncTasks: Promise<any>[] = [fetchLatestTeacherProfileSettings()];
+      const syncTasks: Promise<any>[] = [
+        fetchLatestTeacherProfileSettings(),
+        fetchStudentAbsensi(!isAuto),
+        fetchLatestGradingConfig(),
+      ];
       if (student?.nisn) syncTasks.push(reconcileResetSessionsFromCloud(student.nisn, !isAuto));
       if (typeof mutateAnnouncements === "function") syncTasks.push(Promise.resolve(mutateAnnouncements()));
       if (typeof mutateAssignments === "function") syncTasks.push(Promise.resolve(mutateAssignments()));
@@ -4125,6 +4237,8 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
       if (!isAuto) {
         showAlert("Gagal Sinkronisasi", "Gagal memperbarui data dari server.", "danger");
       }
+    } finally {
+      bypassStudentCacheRef.current = false;
     }
   };
 
@@ -4135,6 +4249,7 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
   const handleManualRefresh = async () => {
     if (isRefreshingData) return;
     setIsRefreshingData(true);
+    bypassStudentCacheRef.current = true;
     try {
       if (student?.nisn) {
         clearStudentCaches(student.nisn, student?.kelas);
@@ -4143,6 +4258,8 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
         mutateAnnouncements(() => fetchAnnouncements(true), { revalidate: false }),
         fetchLatestMotivationalQuote(),
         fetchLatestTeacherProfileSettings(),
+        fetchStudentAbsensi(true),
+        fetchLatestGradingConfig(),
         mutateAssignments(),
         mutateSubmissions(),
         mutateFinalGrades(),
@@ -4156,14 +4273,15 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
     } catch (e) {
       console.warn("Manual refresh error:", e);
     } finally {
+      bypassStudentCacheRef.current = false;
       setTimeout(() => setIsRefreshingData(false), 500);
     }
   };
 
   const examsList = useMemo(() => {
     if (!student) return EMPTY_ARRAY;
-    return rawExams.filter((exam: any) => isExamForClass(exam, student.kelas));
-  }, [rawExams, student]);
+    return rawExams.filter((exam: any) => !deletedColumnIds.has(exam.id) && isExamForClass(exam, student.kelas));
+  }, [rawExams, student, deletedColumnIds]);
 
   const mergedKisiKisiList = useMemo(() => {
     if (!student) return EMPTY_ARRAY;
@@ -4236,123 +4354,21 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
     return combined;
   }, [rawKisiKisiList, examsList, student]);
 
-  const combinedGrades = useMemo(() => {
-    if (!student) return [];
-    
-    // Performance Optimization: Pre-filter once for current student
-    const studentSubmissions = submissionsList.filter((s: any) => 
-      isSameNisn(s.nisn, student.nisn) || isSameNisn(s.nis, student.nisn) || isSameNisn(s.nisn, student.nis) || isSameNisn(s.nis, student.nis) || !s.nisn
-    );
-    const studentFinalGrades = finalGradesList.filter((f: any) => 
-      isSameNisn(f.nisn, student.nisn) || isSameNisn(f.nis, student.nisn) || isSameNisn(f.nisn, student.nis) || isSameNisn(f.nis, student.nis)
-    );
-    
-    const list: any[] = [];
-    
-    assignmentsList.forEach((assign: any) => {
-      const submission = studentSubmissions.find((s: any) => (s.assignmentId === assign.id || (s.id && s.id.includes(assign.id))));
-      const fGrade = studentFinalGrades.find((f: any) => (f.assignmentId === assign.id || (f.id && f.id.startsWith(assign.id))));
-      const gradeVal = (submission?.nilai !== undefined && submission?.nilai !== null && submission?.nilai !== "")
-        ? submission.nilai
-        : (fGrade?.nilai !== undefined && fGrade?.nilai !== null && fGrade?.nilai !== "" ? fGrade.nilai : null);
-
-      if (gradeVal !== null && gradeVal !== undefined) {
-        const isManual = Boolean(assign.isManualColumn || fGrade?.isManualColumn || !submission?.submittedAt);
-        const startDateRaw = assign.startDate || assign.publishedAt || assign.createdAt || fGrade?.startDate || fGrade?.publishedAt;
-        const formattedStartDate = startDateRaw ? new Date(startDateRaw).toLocaleDateString("id-ID", {
-          day: "numeric",
-          month: "short",
-          year: "numeric"
-        }) : "-";
-
-        const submitDateRaw = submission?.submittedAt;
-        const formattedSubmitDate = submitDateRaw ? new Date(submitDateRaw).toLocaleDateString("id-ID", {
-          day: "numeric",
-          month: "short",
-          year: "numeric"
-        }) : null;
-
-        const displayDate = formattedSubmitDate || formattedStartDate;
-
-        list.push({
-          id: assign.id,
-          title: assign.title || assign.materi,
-          bab: assign.bab || fGrade?.bab || "Informatika",
-          subtitle: assign.description || "Tugas Mandiri/Kelompok",
-          type: "Tugas",
-          nilai: Number(gradeVal),
-          isManual,
-          tanggalMulai: formattedStartDate,
-          tanggalSubmit: formattedSubmitDate,
-          tanggal: displayDate,
-          rawDate: startDateRaw || submission?.submittedAt || fGrade?.gradedAt || ""
-        });
-      }
+  const raporSummary = useMemo(() => {
+    return computeStudentRaporSummary({
+      student,
+      targetClass: student?.kelas,
+      assignmentsList: rawAssignments,
+      examsList: rawExams,
+      submissionsList,
+      finalGradesList,
+      absensiList,
+      rubric,
+      deletedColumnIds,
     });
+  }, [student, rawAssignments, rawExams, submissionsList, finalGradesList, absensiList, rubric, deletedColumnIds]);
 
-    examsList.forEach((exam: any) => {
-      const fGrade = studentFinalGrades.find((f: any) => (f.assignmentId === exam.id || f.examId === exam.id || (f.id && f.id.startsWith(`${exam.id}_`))));
-      if (fGrade && !isIncompleteViolationStub(fGrade) && hasValidExamScoreVal(fGrade.nilai ?? fGrade.score)) {
-        const isManual = Boolean(exam.isManualColumn || fGrade?.isManualColumn || exam.isManual);
-        const startDateRaw = exam.startDate || exam.publishedAt || exam.createdAt || fGrade?.startDate || fGrade?.publishedAt;
-        const formattedStartDate = startDateRaw ? new Date(startDateRaw).toLocaleDateString("id-ID", {
-          day: "numeric",
-          month: "short",
-          year: "numeric"
-        }) : "-";
-
-        list.push({
-          id: exam.id,
-          title: exam.title || fGrade.title || "Ujian CBT",
-          bab: exam.bab || fGrade.bab || "Informatika",
-          subtitle: "Ujian / Evaluasi",
-          type: "Ujian",
-          nilai: Number(fGrade.nilai ?? fGrade.score),
-          isManual,
-          tanggalMulai: formattedStartDate,
-          tanggal: formattedStartDate,
-          rawDate: startDateRaw || fGrade.gradedAt || ""
-        });
-      }
-    });
-
-    studentFinalGrades.forEach((fGrade: any) => {
-      const targetId = fGrade.assignmentId || fGrade.examId || fGrade.id;
-      const alreadyInList = list.some(item => item.id === targetId || item.id === fGrade.assignmentId || item.id === fGrade.id);
-      if (!alreadyInList && !isIncompleteViolationStub(fGrade) && hasValidExamScoreVal(fGrade.nilai ?? fGrade.score)) {
-        const isExam = (targetId && (targetId.startsWith("EXM-") || targetId.startsWith("ujian-") || fGrade.type === "CBT" || fGrade.type === "exam"));
-        const asgMatch = assignmentsList.find(a => a.id === targetId || a.id === fGrade.assignmentId);
-        const exmMatch = examsList.find(e => e.id === targetId || e.id === fGrade.assignmentId || e.id === fGrade.examId);
-
-        const titleResolved = fGrade.title || fGrade.materi || fGrade.examTitle || asgMatch?.title || asgMatch?.materi || exmMatch?.title || (isExam ? "Ujian Online" : "Tugas / Penilaian");
-        const startDateRaw = fGrade.startDate || fGrade.publishedAt || asgMatch?.startDate || asgMatch?.publishedAt || asgMatch?.createdAt || exmMatch?.startDate || exmMatch?.publishedAt || exmMatch?.createdAt;
-        const formattedStartDate = startDateRaw ? new Date(startDateRaw).toLocaleDateString("id-ID", {
-          day: "numeric",
-          month: "short",
-          year: "numeric"
-        }) : (fGrade.gradedAt ? new Date(fGrade.gradedAt).toLocaleDateString("id-ID", { day: "numeric", month: "short", year: "numeric" }) : (fGrade.submittedAt ? new Date(fGrade.submittedAt).toLocaleDateString("id-ID", { day: "numeric", month: "short", year: "numeric" }) : "-"));
-
-        list.push({
-          id: targetId,
-          title: titleResolved,
-          bab: fGrade.bab || asgMatch?.bab || exmMatch?.bab || "Informatika",
-          subtitle: isExam ? "Ujian / Evaluasi" : (fGrade.description || "Tugas / Penilaian"),
-          type: isExam ? "Ujian" : "Tugas",
-          nilai: Number(fGrade.nilai ?? fGrade.score),
-          isManual: true,
-          tanggalMulai: formattedStartDate,
-          tanggal: formattedStartDate,
-          rawDate: startDateRaw || fGrade.gradedAt || fGrade.submittedAt || ""
-        });
-      }
-    });
-
-    return list.sort((a, b) => {
-      if (!a.rawDate) return 1;
-      if (!b.rawDate) return -1;
-      return new Date(b.rawDate).getTime() - new Date(a.rawDate).getTime();
-    });
-  }, [assignmentsList, submissionsList, examsList, finalGradesList, student]);
+  const combinedGrades = raporSummary.gradeItems;
 
 
 
@@ -4458,24 +4474,10 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
 
   const attendanceSummary = useMemo(() => {
     if (!student || absensiList.length === 0) return null;
-    const stats = { Hadir: 0, Sakit: 0, Izin: 0, Alpa: 0, Dispen: 0 };
-    let totalMeetings = 0;
-
-    absensiList.forEach(a => {
-        const dataMap = a.data || {};
-        let studentStatus = dataMap[student.nisn];
-        if (!studentStatus) {
-          const found = Object.entries(dataMap).find(([k]) => isSameNisn(k, student.nisn));
-          if (found) studentStatus = found[1];
-        }
-        if (studentStatus) {
-            stats[studentStatus as keyof typeof stats]++;
-            totalMeetings++;
-        }
-    });
-
-    const attended = stats.Hadir + stats.Dispen;
-    const percentageNum = totalMeetings > 0 ? Math.round((attended / totalMeetings) * 100) : 0;
+    const u = getUnifiedAbsensiStats(student, absensiList, student.kelas);
+    const stats = { Hadir: u.hadir, Sakit: u.sakit, Izin: u.izin, Alpa: u.alpa, Dispen: u.dispen };
+    const totalMeetings = u.total;
+    const percentageNum = u.persentase;
     const percentage = percentageNum.toString();
 
     // New Rubric Logic
@@ -4508,63 +4510,8 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
 
   const rataRataSemester = useMemo(() => {
     if (!student || !rubric) return 0;
-
-    // 1. Nilai Kehadiran
-    let stuHadirCount = 0;
-    let stuTotalMeetings = 0;
-    absensiList.forEach((a: any) => {
-      if (isClassMatch(a.kelasRef || "", student.kelas)) {
-        stuTotalMeetings++;
-        const dataMap = a.data || {};
-        let rawStatus = dataMap[student.nisn];
-        if (!rawStatus) {
-          const found = Object.entries(dataMap).find(([k]) => isSameNisn(k, student.nisn));
-          if (found) rawStatus = found[1];
-        }
-        if (rawStatus) {
-          const sStatus = String(rawStatus).toLowerCase();
-          if (sStatus === "hadir" || sStatus === "dispen") {
-            stuHadirCount++;
-          }
-        }
-      }
-    });
-    const nilaiKehadiran = stuTotalMeetings > 0 ? (stuHadirCount / stuTotalMeetings) * 100 : 0;
-
-    // 2. Nilai Tugas & Harian
-    const tugasItems = (finalGradesList || []).filter((g: any) => {
-      if (g.type === "Tugas") return true;
-      const exam = examsList.find((e: any) => e.id === g.assignmentId || e.id === g.examId || e.id === g.id);
-      return !isPTSItem(exam || g) && !isPASItem(exam || g);
-    });
-    const avgTugas = tugasItems.length > 0 
-      ? tugasItems.reduce((sum: number, item: any) => sum + (Number(item.nilai ?? item.score) || 0), 0) / tugasItems.length 
-      : 0;
-
-    // 3. Nilai UTS
-    const utsItem = (finalGradesList || []).find((g: any) => {
-      const exam = examsList.find((e: any) => e.id === g.assignmentId || e.id === g.examId || e.id === g.id);
-      return isPTSItem(exam || g);
-    });
-    const nilaiUts = utsItem ? (Number(utsItem.nilai ?? utsItem.score) || 0) : 0;
-
-    // 4. Nilai UAS
-    const uasItem = (finalGradesList || []).find((g: any) => {
-      const exam = examsList.find((e: any) => e.id === g.assignmentId || e.id === g.examId || e.id === g.id);
-      return isPASItem(exam || g);
-    });
-    const nilaiUas = uasItem ? (Number(uasItem.nilai ?? uasItem.score) || 0) : 0;
-
-    // Final Calculation based on teacher's rubric
-    const finalScore = (
-      (nilaiKehadiran * (rubric.kehadiran / 100)) +
-      (avgTugas * (rubric.tugas / 100)) +
-      (nilaiUts * (rubric.uts / 100)) +
-      (nilaiUas * (rubric.uas / 100))
-    );
-    
-    return Math.round(finalScore);
-  }, [finalGradesList, absensiList, examsList, student, rubric]);
+    return raporSummary.finalScore;
+  }, [student, rubric, raporSummary]);
 
   const rankings = useMemo(() => {
     if (!student) {
@@ -4816,112 +4763,16 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
 
   const reportCardGrade = useMemo(() => {
     if (!student || !rubric) return null;
-
-    // 1. Nilai Kehadiran (Percentage of meetings attended/dispen)
-    let studentHadirCount = 0;
-    let studentTotalMeetings = 0;
-
-    // Filter absensi by student's class (normalized) and count meetings
-    absensiList.forEach(a => {
-      if (isClassMatch(a.kelasRef || "", student.kelas)) {
-        studentTotalMeetings++;
-        const dataMap = a.data || {};
-        let rawStatus = dataMap[student.nisn];
-        if (!rawStatus) {
-          const matchedEntry = Object.entries(dataMap).find(([k]) => isSameNisn(k, student.nisn));
-          if (matchedEntry) rawStatus = matchedEntry[1];
-        }
-        if (rawStatus) {
-          const sStatus = String(rawStatus).toLowerCase();
-          if (sStatus === "hadir" || sStatus === "dispen") {
-            studentHadirCount++;
-          }
-        }
-      }
-    });
-
-    const nilaiKehadiran = studentTotalMeetings > 0 ? (studentHadirCount / studentTotalMeetings) * 100 : 0;
-
-    // 2. Nilai Tugas & Harian (Include Tasks and Exams that are NOT UTS/UAS)
-    const tugasVals: number[] = [];
-    let nilaiUts = 0;
-    let nilaiUas = 0;
-    const matchedGradeIds = new Set<string>();
-
-    const studentAssignments = assignmentsList.filter(a => isAssignmentForClass(a, student.kelas));
-    studentAssignments.forEach(a => {
-      const sub = submissionsList.find(s => 
-        (String(s.assignmentId) === String(a.id) || s.id === `SUB-${student.nisn}-${a.id}`) && 
-        (isSameNisn(s.nisn, student.nisn) || !s.nisn)
-      );
-      const fGrade = finalGradesList.find(f => (f.assignmentId === a.id || f.id === `${a.id}_${student.nisn}`) && isSameNisn(f.nisn, student.nisn));
-      if (fGrade?.id) matchedGradeIds.add(String(fGrade.id));
-      matchedGradeIds.add(String(a.id));
-      const val = sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "" ? sub.nilai : (fGrade?.nilai ?? fGrade?.score);
-      if (val !== undefined && val !== null && val !== "") {
-        tugasVals.push(Number(val));
-      } else {
-        tugasVals.push(0);
-      }
-    });
-
-    const studentExams = examsList.filter(e => isExamForClass(e, student.kelas));
-    studentExams.forEach(e => {
-      const fGrade = finalGradesList.find(f =>
-        (f.alignmentId === e.id || f.assignmentId === e.id || f.examId === e.id || (f.id && f.id.startsWith(`${e.id}_`))) &&
-        (isSameNisn(f.nisn, student.nisn) || isSameNisn(f.nis, student.nisn))
-      );
-      if (fGrade?.id) matchedGradeIds.add(String(fGrade.id));
-      matchedGradeIds.add(String(e.id));
-      const rawScore = fGrade?.nilai ?? fGrade?.score;
-      if (rawScore !== undefined && rawScore !== null && rawScore !== "") {
-        const n = Number(rawScore);
-        if (isPTSItem(e)) nilaiUts = n;
-        else if (isPASItem(e)) nilaiUas = n;
-        else tugasVals.push(n);
-      } else {
-        if (isPTSItem(e)) nilaiUts = 0;
-        else if (isPASItem(e)) nilaiUas = 0;
-        else tugasVals.push(0);
-      }
-    });
-
-    // Include any standalone/unmatched grades from finalGradesList (e.g. if metadata wasn't in assignmentsList/examsList)
-    finalGradesList.forEach(f => {
-      if (!(isSameNisn(f.nisn, student.nisn) || isSameNisn(f.nis, student.nisn))) return;
-      if (isIncompleteViolationStub(f)) return;
-      const targetId = String(f.assignmentId || f.examId || f.alignmentId || f.id || "");
-      if (matchedGradeIds.has(String(f.id)) || (targetId && matchedGradeIds.has(targetId))) return;
-      const rawScore = f.nilai ?? f.score;
-      if (!hasValidExamScoreVal(rawScore)) return;
-      const n = Number(rawScore);
-      if (isPTSItem(f)) nilaiUts = n;
-      else if (isPASItem(f)) nilaiUas = n;
-      else tugasVals.push(n);
-    });
-
-    const avgTugas = tugasVals.length > 0 
-      ? tugasVals.reduce((sum, item) => sum + item, 0) / tugasVals.length 
-      : 0;
-
-    // Final Calculation based on teacher's rubric
-    const finalScore = (
-      (nilaiKehadiran * (rubric.kehadiran / 100)) +
-      (avgTugas * (rubric.tugas / 100)) +
-      (nilaiUts * (rubric.uts / 100)) +
-      (nilaiUas * (rubric.uas / 100))
-    );
-
     return {
-      nilaiKehadiran: Math.round(nilaiKehadiran),
-      avgTugas: Math.round(avgTugas),
-      nilaiUts: Math.round(nilaiUts),
-      nilaiUas: Math.round(nilaiUas),
-      finalScore: Math.round(finalScore),
-      totalMeetings: studentTotalMeetings,
-      hadirCount: studentHadirCount
+      nilaiKehadiran: raporSummary.nilaiKehadiran,
+      avgTugas: raporSummary.avgTugas,
+      nilaiUts: raporSummary.nilaiUts,
+      nilaiUas: raporSummary.nilaiUas,
+      finalScore: raporSummary.finalScore,
+      totalMeetings: raporSummary.absensi.total,
+      hadirCount: raporSummary.absensi.hadir + raporSummary.absensi.dispen,
     };
-  }, [student, rubric, absensiList, assignmentsList, submissionsList, finalGradesList, examsList]);
+  }, [student, rubric, raporSummary]);
 
   const [taskSearch, setTaskSearch] = useState("");
   const [activeProfileTab, setActiveProfileTab] = useState("Data Pribadi");
@@ -4975,19 +4826,21 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
       }
 
       const sub = submissionsList.find((s) => {
-        const matchAsg = String(s.assignmentId).trim() === String(assignment.id).trim() ||
-          s.id === `SUB-${student.nisn}-${assignment.id}` ||
-          (s.id && (s.id.endsWith(`-${assignment.id}`) || s.id.includes(assignment.id)));
+        const matchAsg = doesSubmissionMatchItem(s, String(assignment.id));
         const matchStudent = isSameNisn(s.nisn, student.nisn) || isSameNisn(s.nis, student.nisn) || !s.nisn;
         return matchAsg && matchStudent;
       });
-      const fGrade = finalGradesList.find((f) => 
-        (String(f.assignmentId).trim() === String(assignment.id).trim() || f.id === `${assignment.id}_${student.nisn}` || f.id === `FG-${student.nisn}-${assignment.id}` || (f.id && f.id.includes(assignment.id))) && 
-        (isSameNisn(f.nisn, student.nisn) || isSameNisn(f.nis, student.nisn))
-      );
-      const gradeVal = sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "" 
-        ? sub.nilai 
-        : (fGrade?.nilai !== undefined && fGrade?.nilai !== null && fGrade?.nilai !== "" ? fGrade.nilai : (fGrade?.score ?? null));
+      let fGrade: any = null;
+      finalGradesList.forEach((f) => {
+        if (
+          doesFinalGradeMatchItem(f, String(assignment.id)) &&
+          (isSameNisn(f.nisn, student.nisn) || isSameNisn(f.nis, student.nisn))
+        ) {
+          fGrade = pickPreferredGradeRecord(fGrade, f);
+        }
+      });
+      const resolved = resolveAssignmentScore(sub, fGrade);
+      const gradeVal = resolved !== "" ? resolved : null;
       
       const isGraded = gradeVal !== null && gradeVal !== undefined && gradeVal !== "";
       const isCompleted = isGraded || (!!sub && sub.status !== "ditolak");
@@ -7814,21 +7667,7 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                         if (!student) return;
                         setIsDownloadingRaporPdf(true);
                         try {
-                          const stats = { Hadir: 0, Sakit: 0, Izin: 0, Alpa: 0, Dispen: 0 };
-                          let totalMeetings = 0;
-                          absensiList.forEach((a: any) => {
-                            const s = a.data?.[student.nisn];
-                            if (s) {
-                              if (s === "Hadir") stats.Hadir++;
-                              else if (s === "Sakit") stats.Sakit++;
-                              else if (s === "Izin") stats.Izin++;
-                              else if (s === "Alpa") stats.Alpa++;
-                              else if (s === "Dispen") stats.Dispen++;
-                              totalMeetings++;
-                            }
-                          });
-                          const attended = stats.Hadir + stats.Dispen;
-                          const persentase = totalMeetings > 0 ? Math.round((attended / totalMeetings) * 100) : 0;
+                          const absUnified = getUnifiedAbsensiStats(student, absensiList, student.kelas);
 
                           const freshTeacherSettings = await fetchLatestTeacherProfileSettings();
 
@@ -7849,13 +7688,13 @@ _Laporan dikirim secara mandiri oleh Siswa untuk berbagi progres belajar. Terima
                             },
                             rubric,
                             attendanceStats: {
-                              hadir: stats.Hadir,
-                              sakit: stats.Sakit,
-                              izin: stats.Izin,
-                              alpa: stats.Alpa,
-                              dispen: stats.Dispen,
-                              total: totalMeetings,
-                              persentase,
+                              hadir: absUnified.hadir,
+                              sakit: absUnified.sakit,
+                              izin: absUnified.izin,
+                              alpa: absUnified.alpa,
+                              dispen: absUnified.dispen,
+                              total: absUnified.total,
+                              persentase: absUnified.nilaiKehadiran,
                             },
                             gradeItems: combinedGrades.map((g: any) => ({
                               title: g.title || "-",

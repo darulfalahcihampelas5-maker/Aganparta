@@ -1,3 +1,4 @@
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import { SimulasiBKSettings } from "../components/teacher/SimulasiBKSettings";
 import { QuotaStatusWidget } from "../components/teacher/QuotaStatusWidget";
 const DatabaseMaintenanceModal = React.lazy(() =>
@@ -13,7 +14,6 @@ import type {
 const ExcelExportPreviewModal = React.lazy(() =>
   import("../components/teacher/ExcelExportPreviewModal").then((m) => ({ default: m.ExcelExportPreviewModal }))
 );
-import React, { useState, useEffect, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "motion/react";
 import { useAuth } from "../AuthContext";
@@ -41,6 +41,14 @@ import {
 } from "firebase/firestore";
 import { dbGetDocs as getDocs, dbGetDoc as getDoc, dbSetDoc as setDoc, dbDeleteDoc as deleteDoc, isFirebaseQuotaExhausted, setFirebaseQuotaExhausted, isSupabaseQuotaExhausted, setSupabaseQuotaExhausted, checkAndClearQuotaOnRecovery, checkSupabaseHealth, SupabaseHealthInfo, getFinalGradesForExam, syncSubmissionsIncremental, subscribeToSubmissions } from "../lib/supabaseSync";
 import { OperationType, handleFirestoreError, getLocalCache, setLocalCache, getPersistentCache, getPersistentCacheEntry, removePersistentCache, clearTeacherCaches } from "../lib/firestoreUtils";
+import {
+  getUnifiedAbsensiStats,
+  computeStudentRaporSummary,
+  resolveAssignmentScore,
+  resolveExamScore,
+  doesSubmissionMatchItem,
+  pickPreferredGradeRecord,
+} from "../lib/raporCalc";
 import { googleSignIn, ensureGoogleWorkspaceToken, GOOGLE_FORMS_BODY_SCOPE } from "../lib/googleAuth";
 import { fetchWithRetry } from "../lib/fetchWithRetry";
 import {
@@ -244,36 +252,7 @@ const trackUsage = (reads = 0, writes = 0) => {
 };
 
 export function getStudentAbsensiCounts(s: any, absList: any[], targetClass?: string) {
-  let hadir = 0;
-  let sakit = 0;
-  let izin = 0;
-  let alpa = 0;
-  let dispen = 0;
-
-  const relevantAbs = (absList || []).filter(a => !targetClass || a.kelasRef === targetClass || a.kelas === targetClass);
-
-  relevantAbs.forEach(a => {
-    let statusVal: string | null = null;
-    if (a.data && (a.data[s.nisn] !== undefined || (s.id && a.data[s.id] !== undefined))) {
-      statusVal = String(a.data[s.nisn] ?? a.data[s.id]);
-    } else if (a.nisn === s.nisn || (s.id && a.studentId === s.id)) {
-      statusVal = String(a.status || '');
-    }
-
-    if (statusVal) {
-      const st = statusVal.trim().toLowerCase();
-      if (st === 'hadir' || st === 'h') hadir++;
-      else if (st === 'sakit' || st === 's') sakit++;
-      else if (st === 'izin' || st === 'i') izin++;
-      else if (st === 'alpa' || st === 'a') alpa++;
-      else if (st === 'dispen' || st === 'd') dispen++;
-    }
-  });
-
-  const total = hadir + sakit + izin + alpa + dispen;
-  const persentase = total > 0 ? Math.round(((hadir + dispen) / total) * 100) : 0;
-
-  return { hadir, sakit, izin, alpa, dispen, total, persentase };
+  return getUnifiedAbsensiStats(s, absList, targetClass);
 }
 
 const INFORMATIKA_X_CHAPTERS = [
@@ -1711,9 +1690,17 @@ export default function DashboardTeacher() {
       setDeletedColumnIds((prev) => {
         const next = new Set(prev);
         next.delete(backup.id);
+        const arr = Array.from(next);
+        const nowIso = new Date().toISOString();
         try {
-          localStorage.setItem("firas_deleted_column_ids", JSON.stringify(Array.from(next)));
+          localStorage.setItem("firas_deleted_column_ids", JSON.stringify(arr));
+          localStorage.setItem("firas_deleted_column_ids_ts", nowIso);
         } catch (_) {}
+        void setDoc(
+          doc(db, "config", "deleted_columns"),
+          { ids: arr, updatedAt: nowIso },
+          { merge: true }
+        ).catch(() => {});
         return next;
       });
       setDeletedBackups((prev) => {
@@ -2009,15 +1996,7 @@ export default function DashboardTeacher() {
     return map;
   }, [finalGradesList]);
 
-  const absensiByNisnLookup = useMemo(() => {
-    const map = new Map<string, any[]>();
-    absensiList.forEach(abs => {
-      if (!abs.nisn) return;
-      if (!map.has(abs.nisn)) map.set(abs.nisn, []);
-      map.get(abs.nisn)!.push(abs);
-    });
-    return map;
-  }, [absensiList]);
+  // Attendance is looked up via absensiByClassLookup & getUnifiedAbsensiStats
 
   // Grading State
   const [isGradingModalOpen, setIsGradingModalOpen] = useState(false);
@@ -3166,6 +3145,31 @@ export default function DashboardTeacher() {
           } catch (e) {
             console.warn("Failed fetching submission_deadline:", e);
           }
+
+          try {
+            const delColSnap = await getDoc(doc(db, "config", "deleted_columns"));
+            if (delColSnap.exists() && Array.isArray(delColSnap.data()?.ids)) {
+              const cloudIds: string[] = delColSnap.data()!.ids.map((v: any) => String(v));
+              const cloudTs = new Date(delColSnap.data()?.updatedAt || 0).getTime() || 0;
+              const localTs = Number(new Date(localStorage.getItem("firas_deleted_column_ids_ts") || 0).getTime() || 0);
+              if (cloudTs >= localTs) {
+                const nextSet = new Set(cloudIds);
+                setDeletedColumnIds(nextSet);
+                try {
+                  localStorage.setItem("firas_deleted_column_ids", JSON.stringify(Array.from(nextSet)));
+                } catch (_) {}
+              }
+            } else if (deletedColumnIds.size > 0) {
+              const nowIso = new Date().toISOString();
+              void setDoc(
+                doc(db, "config", "deleted_columns"),
+                { ids: Array.from(deletedColumnIds), updatedAt: nowIso },
+                { merge: true }
+              ).catch(() => {});
+            }
+          } catch (e) {
+            console.warn("Failed fetching deleted_columns:", e);
+          }
         })(),
 
         // 12. Kisi-Kisi Ujian Links
@@ -4044,9 +4048,17 @@ export default function DashboardTeacher() {
             setDeletedColumnIds((prev) => {
               const next = new Set(prev);
               next.add(colId);
+              const arr = Array.from(next);
+              const nowIso = new Date().toISOString();
               try {
-                localStorage.setItem("firas_deleted_column_ids", JSON.stringify(Array.from(next)));
+                localStorage.setItem("firas_deleted_column_ids", JSON.stringify(arr));
+                localStorage.setItem("firas_deleted_column_ids_ts", nowIso);
               } catch (_) {}
+              void setDoc(
+                doc(db, "config", "deleted_columns"),
+                { ids: arr, updatedAt: nowIso },
+                { merge: true }
+              ).catch(() => {});
               return next;
             });
 
@@ -5506,98 +5518,47 @@ export default function DashboardTeacher() {
   };
 
   const collectStudentReportData = (stu: any) => {
-    const targetClass = stu.kelas || selectedClassFilter;
-    const studentAbs = absensiByNisnLookup.get(stu.nisn) || absensiList;
-    const absCounts = getStudentAbsensiCounts(stu, studentAbs, targetClass);
-    const studentKey = String(stu.nisn || stu.nis || "").trim();
-    const studentGradesMap =
-      finalGradesByNisnLookup.get(studentKey) ||
-      finalGradesByNisnLookup.get(studentKey.replace(/^0+/, "")) ||
-      finalGradesByNisnLookup.get(studentKey.replace(/^0+/, "").padStart(10, "0"));
-    const studentSubs =
-      submissionsByNisnLookup.get(studentKey) ||
-      submissionsByNisnLookup.get(studentKey.replace(/^0+/, "")) ||
+    const targetClass = selectedClassFilter || stu.kelas;
+    const stuKey = String(stu.nisn || stu.nis || "").trim();
+    const stuSubs =
+      submissionsByNisnLookup.get(stuKey) ||
+      submissionsByNisnLookup.get(stuKey.replace(/^0+/, "")) ||
+      submissionsByNisnLookup.get(stuKey.replace(/^0+/, "").padStart(10, "0")) ||
       [];
+    const stuGrades =
+      finalGradesByNisnListLookup.get(stuKey) ||
+      finalGradesByNisnListLookup.get(stuKey.replace(/^0+/, "")) ||
+      finalGradesByNisnListLookup.get(stuKey.replace(/^0+/, "").padStart(10, "0")) ||
+      [];
+    const classAbs = absensiByClassLookup.get(normalizeClassName(targetClass)) || absensiList;
 
-    const gradeItems: { title: string; type: string; bab: string; tanggal: string; nilai: number }[] = [];
-    const tugasVals: number[] = [];
-    let nilaiUts = 0;
-    let nilaiUas = 0;
-
-    assignmentsList
-      .filter((a) => isAssignmentForClass(a, targetClass) && !deletedColumnIds.has(a.id))
-      .forEach((a) => {
-        const sub = studentSubs.find((s) => s.assignmentId === a.id);
-        const fGrade = studentGradesMap?.get(a.id);
-        const cellKey = `${a.id}_${stu.nisn}`;
-        const rawScore =
-          editedRekapGrades[cellKey] !== undefined
-            ? editedRekapGrades[cellKey]
-            : sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "" && sub?.status === "sudah dinilai"
-            ? sub.nilai
-            : fGrade?.nilai !== undefined && fGrade?.nilai !== null && fGrade?.nilai !== ""
-            ? fGrade.nilai
-            : sub?.nilai;
-
-        if (rawScore !== undefined && rawScore !== null && rawScore !== "") {
-          const num = Number(rawScore);
-          tugasVals.push(num);
-          const dRaw = sub?.submittedAt || a.publishedAt || a.createdAt;
-          gradeItems.push({
-            title: a.materi || a.title || "Tugas",
-            type: "Tugas",
-            bab: a.bab || "-",
-            tanggal: dRaw ? new Date(dRaw).toLocaleDateString("id-ID", { day: "numeric", month: "short", year: "numeric" }) : "-",
-            nilai: num,
-          });
-        } else {
-          tugasVals.push(0);
-        }
-      });
-
-    examsList
-      .filter((e) => isExamForClass(e, targetClass) && !deletedColumnIds.has(e.id))
-      .forEach((e) => {
-        const fGrade = studentGradesMap?.get(e.id);
-        const cellKey = `${e.id}_${stu.nisn}`;
-        const rawScore =
-          editedRekapGrades[cellKey] !== undefined
-            ? editedRekapGrades[cellKey]
-            : fGrade?.nilai ?? fGrade?.score;
-
-        if (rawScore !== undefined && rawScore !== null && rawScore !== "") {
-          const num = Number(rawScore);
-          if (isPTSItem(e)) nilaiUts = num;
-          else if (isPASItem(e)) nilaiUas = num;
-          else tugasVals.push(num);
-
-          const dRaw = fGrade?.submittedAt || e.createdAt;
-          gradeItems.push({
-            title: e.title || "Ujian CBT",
-            type: "Ujian CBT",
-            bab: e.bab || "-",
-            tanggal: dRaw ? new Date(dRaw).toLocaleDateString("id-ID", { day: "numeric", month: "short", year: "numeric" }) : "-",
-            nilai: num,
-          });
-        } else {
-          if (isPTSItem(e)) nilaiUts = 0;
-          else if (isPASItem(e)) nilaiUas = 0;
-          else tugasVals.push(0);
-        }
-      });
-
-    const avgTugas = tugasVals.length > 0 ? Math.round(tugasVals.reduce((a, b) => a + b, 0) / tugasVals.length) : 0;
-    const nilaiKehadiran = absCounts.total > 0 ? absCounts.persentase : 100;
-    const finalRaporScore = calculateNilaiRapor(stu);
+    const summary = computeStudentRaporSummary({
+      student: stu,
+      targetClass,
+      assignmentsList,
+      examsList,
+      submissionsList: stuSubs,
+      finalGradesList: stuGrades,
+      absensiList: classAbs,
+      rubric,
+      deletedColumnIds,
+      editedRekapGrades,
+    });
 
     return {
-      absCounts,
-      nilaiKehadiran,
-      avgTugas,
-      nilaiUts,
-      nilaiUas,
-      gradeItems,
-      finalRaporScore,
+      absCounts: summary.absensi,
+      nilaiKehadiran: summary.nilaiKehadiran,
+      avgTugas: summary.avgTugas,
+      nilaiUts: summary.nilaiUts,
+      nilaiUas: summary.nilaiUas,
+      gradeItems: summary.gradeItems.map((g) => ({
+        title: g.title,
+        type: g.type === "Ujian" ? "Ujian CBT" : "Tugas",
+        bab: g.bab,
+        tanggal: g.tanggal,
+        nilai: g.nilai,
+      })),
+      finalRaporScore: summary.finalScore,
     };
   };
 
@@ -5670,78 +5631,6 @@ export default function DashboardTeacher() {
       averageScore
     };
   }, [examsList, finalGradesList]);
-
-  const rankings = useMemo(() => {
-    if (!selectedClassFilter || studentsList.length === 0 || !rubric) return new Map();
-    
-    const studentsInClass = studentsList.filter(s => isClassMatch(s.kelas, selectedClassFilter));
-    if (studentsInClass.length === 0) return new Map();
-
-    const studentPerformance = studentsInClass.map((stu: any) => {
-      // 1. Nilai Kehadiran
-      let stuHadirCount = 0;
-      let stuTotalMeetings = 0;
-      absensiList.forEach((a: any) => {
-        if (isClassMatch(a.kelasRef, selectedClassFilter)) {
-          stuTotalMeetings++;
-          if (a.data && a.data[stu.nisn]) {
-            const sStatus = String(a.data[stu.nisn]).toLowerCase();
-            if (sStatus === "hadir" || sStatus === "dispen") {
-              stuHadirCount++;
-            }
-          }
-        }
-      });
-      const nilaiKehadiran = stuTotalMeetings > 0 ? (stuHadirCount / stuTotalMeetings) * 100 : 0;
-
-      // 2. Nilai Tugas & Harian
-      const stuGrades = finalGradesList.filter((g: any) => g.nisn === stu.nisn);
-      const tugasItems = stuGrades.filter((g: any) => {
-        if (g.type === "Tugas") return true;
-        const exam = examsList.find((e: any) => e.id === g.assignmentId || e.id === g.id);
-        return !isPTSItem(exam || g) && !isPASItem(exam || g);
-      });
-      const avgTugas = tugasItems.length > 0 
-        ? tugasItems.reduce((sum: number, item: any) => sum + (Number(item.nilai) || 0), 0) / tugasItems.length 
-        : 0;
-
-      // 3. Nilai UTS
-      const utsItem = stuGrades.find((g: any) => {
-        const exam = examsList.find((e: any) => e.id === g.assignmentId || e.id === g.id);
-        return isPTSItem(exam || g);
-      });
-      const nilaiUts = utsItem ? (Number(utsItem.nilai) || 0) : 0;
-
-      // 4. Nilai UAS
-      const uasItem = stuGrades.find((g: any) => {
-        const exam = examsList.find((e: any) => e.id === g.assignmentId || e.id === g.id);
-        return isPASItem(exam || g);
-      });
-      const nilaiUas = uasItem ? (Number(uasItem.nilai) || 0) : 0;
-
-      // Final Calculation based on teacher's rubric
-      const finalScore = (
-        (nilaiKehadiran * (rubric.kehadiran / 100)) +
-        (avgTugas * (rubric.tugas / 100)) +
-        (nilaiUts * (rubric.uts / 100)) +
-        (nilaiUas * (rubric.uas / 100))
-      );
-
-      return {
-        nisn: stu.nisn,
-        finalScore: finalScore
-      };
-    });
-
-    studentPerformance.sort((a, b) => b.finalScore - a.finalScore);
-
-    const rankMap = new Map();
-    studentPerformance.forEach((item, index) => {
-      rankMap.set(item.nisn, index + 1);
-    });
-
-    return rankMap;
-  }, [studentsList, selectedClassFilter, finalGradesList, absensiList, examsList, rubric]);
 
   const rekapTableColumns = useMemo(() => {
     const cols: any[] = [];
@@ -5890,7 +5779,8 @@ export default function DashboardTeacher() {
       const nisnVariants = getNisnVariants(s.nisn, s.nis);
       if (nisnVariants.length === 0 || !s.assignmentId) return;
       nisnVariants.forEach((nKey) => {
-        map.set(`${nKey}_${s.assignmentId}`, s);
+        const k = `${nKey}_${s.assignmentId}`;
+        map.set(k, pickPreferredGradeRecord(map.get(k), s));
       });
     });
     return map;
@@ -5909,14 +5799,89 @@ export default function DashboardTeacher() {
     return map;
   }, [submissionsList]);
 
+  const finalGradesByNisnListLookup = useMemo(() => {
+    const map = new Map<string, any[]>();
+    finalGradesList.forEach((f) => {
+      const nisnVariants = getNisnVariants(f.nisn, f.nis);
+      if (nisnVariants.length === 0) return;
+      nisnVariants.forEach((nKey) => {
+        if (!map.has(nKey)) map.set(nKey, []);
+        map.get(nKey)!.push(f);
+      });
+    });
+    return map;
+  }, [finalGradesList]);
+
+  const absensiByClassLookup = useMemo(() => {
+    const map = new Map<string, any[]>();
+    absensiList.forEach((a) => {
+      const clsKey = normalizeClassName(a.kelasRef || a.kelas || "");
+      if (!map.has(clsKey)) map.set(clsKey, []);
+      map.get(clsKey)!.push(a);
+    });
+    return map;
+  }, [absensiList]);
+
   const studentAbsensiLookup = useMemo(() => {
     const map = new Map<string, any>();
     studentsList.forEach(stu => {
-      const key = `${stu.nisn}_${selectedClassFilter || stu.kelas}`;
-      map.set(key, getStudentAbsensiCounts(stu, absensiList, selectedClassFilter || stu.kelas));
+      const cls = selectedClassFilter || stu.kelas;
+      const key = `${stu.nisn}_${cls}`;
+      const classAbs = absensiByClassLookup.get(normalizeClassName(cls)) || absensiList;
+      map.set(key, getStudentAbsensiCounts(stu, classAbs, cls));
     });
     return map;
-  }, [studentsList, absensiList, selectedClassFilter]);
+  }, [studentsList, absensiList, absensiByClassLookup, selectedClassFilter]);
+
+  const rankings = useMemo(() => {
+    if (!selectedClassFilter || studentsList.length === 0 || !rubric) return new Map();
+
+    const studentsInClass = studentsList.filter(s => isClassMatch(s.kelas, selectedClassFilter));
+    if (studentsInClass.length === 0) return new Map();
+
+    const classAbs = absensiByClassLookup.get(normalizeClassName(selectedClassFilter)) || absensiList;
+
+    const studentPerformance = studentsInClass.map((stu: any) => {
+      const stuKey = String(stu.nisn || stu.nis || "").trim();
+      const stuSubs =
+        submissionsByNisnLookup.get(stuKey) ||
+        submissionsByNisnLookup.get(stuKey.replace(/^0+/, "")) ||
+        submissionsByNisnLookup.get(stuKey.replace(/^0+/, "").padStart(10, "0")) ||
+        [];
+      const stuGrades =
+        finalGradesByNisnListLookup.get(stuKey) ||
+        finalGradesByNisnListLookup.get(stuKey.replace(/^0+/, "")) ||
+        finalGradesByNisnListLookup.get(stuKey.replace(/^0+/, "").padStart(10, "0")) ||
+        [];
+
+      const summary = computeStudentRaporSummary({
+        student: stu,
+        targetClass: selectedClassFilter,
+        assignmentsList,
+        examsList,
+        submissionsList: stuSubs,
+        finalGradesList: stuGrades,
+        absensiList: classAbs,
+        rubric,
+        deletedColumnIds,
+        editedRekapGrades,
+      });
+
+      return {
+        nisn: stu.nisn,
+        finalScore: summary.finalScore,
+      };
+    });
+
+    studentPerformance.sort((a, b) => b.finalScore - a.finalScore);
+
+    const rankMap = new Map();
+    studentPerformance.forEach((item, index) => {
+      rankMap.set(item.nisn, index + 1);
+    });
+
+    return rankMap;
+  }, [studentsList, selectedClassFilter, finalGradesList, absensiList, absensiByClassLookup, assignmentsList, examsList, submissionsList, submissionsByNisnLookup, finalGradesByNisnListLookup, rubric, deletedColumnIds, editedRekapGrades]);
 
   const filteredAndSortedStudents = useMemo(() => {
     return studentsList
@@ -6417,82 +6382,34 @@ export default function DashboardTeacher() {
   };
 
   const calculateNilaiRapor = (stu: any) => {
-    const studentNisn = String(stu.nisn || stu.nis || "").trim();
+    const studentNisn = String(stu?.nisn || stu?.nis || "").trim();
     if (!studentNisn) return 0;
     const targetClass = selectedClassFilter || stu.kelas;
-    
-    // Use Pre-calculated maps for O(1) lookups
-    const studentAbs = absensiByNisnLookup.get(studentNisn) || absensiByNisnLookup.get(studentNisn.replace(/^0+/, "")) || [];
-    const { total, persentase } = getStudentAbsensiCounts(stu, studentAbs, targetClass);
-    const nilaiKehadiran = total > 0 ? persentase : 100;
 
-    const tugasVals: number[] = [];
-    let utsVal = 0;
-    let uasVal = 0;
-
-    const studentGrades =
-      finalGradesByNisnLookup.get(studentNisn) ||
-      finalGradesByNisnLookup.get(studentNisn.replace(/^0+/, "")) ||
-      finalGradesByNisnLookup.get(studentNisn.replace(/^0+/, "").padStart(10, "0"));
-    const studentSubmissions =
+    const studentSubs =
       submissionsByNisnLookup.get(studentNisn) ||
-      submissionsByNisnLookup.get(studentNisn.replace(/^0+/, ""));
+      submissionsByNisnLookup.get(studentNisn.replace(/^0+/, "")) ||
+      submissionsByNisnLookup.get(studentNisn.replace(/^0+/, "").padStart(10, "0")) ||
+      [];
+    const studentGrades =
+      finalGradesByNisnListLookup.get(studentNisn) ||
+      finalGradesByNisnListLookup.get(studentNisn.replace(/^0+/, "")) ||
+      finalGradesByNisnListLookup.get(studentNisn.replace(/^0+/, "").padStart(10, "0")) ||
+      [];
+    const classAbs = absensiByClassLookup.get(normalizeClassName(targetClass)) || absensiList;
 
-    const validAssignments = assignmentsList.filter((a) => isAssignmentForClass(a, targetClass));
-    validAssignments.forEach((a) => {
-      const fGrade = studentGrades?.get(a.id);
-      const sub = studentSubmissions?.find(s => s.assignmentId === a.id);
-      
-      const cellKey = `${a.id}_${studentNisn}`;
-      const isEdited = editedRekapGrades[cellKey] !== undefined;
-      const val = isEdited
-        ? editedRekapGrades[cellKey]
-        : (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "" && sub?.status === "sudah dinilai"
-            ? sub.nilai
-            : (fGrade?.nilai !== undefined && fGrade?.nilai !== null && fGrade?.nilai !== ""
-                ? fGrade.nilai
-                : (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "" ? sub.nilai : "")));
-      
-      if (val !== undefined && val !== null && val !== "") {
-        tugasVals.push(Number(val));
-      } else {
-        tugasVals.push(0);
-      }
-    });
-
-    const validExams = examsList.filter((e) => isExamForClass(e, targetClass));
-    validExams.forEach((e) => {
-      const fGrade = studentGrades?.get(e.id);
-      const cellKey = `${e.id}_${studentNisn}`;
-      const isEdited = editedRekapGrades[cellKey] !== undefined;
-      const val = isEdited ? editedRekapGrades[cellKey] : (fGrade?.nilai ?? fGrade?.score);
-
-      if (val !== undefined && val !== null && val !== "") {
-        const n = Number(val);
-        if (isPTSItem(e)) utsVal = n;
-        else if (isPASItem(e)) uasVal = n;
-        else tugasVals.push(n);
-      } else {
-        if (isPTSItem(e)) utsVal = 0;
-        else if (isPASItem(e)) uasVal = 0;
-        else tugasVals.push(0);
-      }
-    });
-
-    const avgTugas = tugasVals.length > 0 ? tugasVals.reduce((a, b) => a + b, 0) / tugasVals.length : 0;
-    
-    const rKehadiran = Number(rubric?.kehadiran ?? 20);
-    const rTugas = Number(rubric?.tugas ?? 50);
-    const rUts = Number(rubric?.uts ?? 10);
-    const rUas = Number(rubric?.uas ?? 20);
-
-    const finalRapor =
-      nilaiKehadiran * (rKehadiran / 100) +
-      avgTugas * (rTugas / 100) +
-      utsVal * (rUts / 100) +
-      uasVal * (rUas / 100);
-
-    return Math.round(finalRapor);
+    return computeStudentRaporSummary({
+      student: stu,
+      targetClass,
+      assignmentsList,
+      examsList,
+      submissionsList: studentSubs,
+      finalGradesList: studentGrades,
+      absensiList: classAbs,
+      rubric,
+      deletedColumnIds,
+      editedRekapGrades,
+    }).finalScore;
   };
 
   const generateNilaiPDFDoc = async () => {
@@ -6592,17 +6509,11 @@ export default function DashboardTeacher() {
           const fg = gradesLookupMap.get(`${stuKey}_${evalItem.id}`);
           const sub = submissionsLookupMap.get(`${stuKey}_${evalItem.id}`);
           const cellKey = `${evalItem.id}_${stu.nisn}`;
-          const isEdited = editedRekapGrades[cellKey] !== undefined;
+          const editedVal = editedRekapGrades[cellKey] !== undefined ? editedRekapGrades[cellKey] : undefined;
 
-          const val = isEdited
-            ? editedRekapGrades[cellKey]
-            : (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "" && sub?.status === "sudah dinilai"
-                ? sub.nilai
-                : (fg?.nilai !== undefined && fg?.nilai !== null && fg?.nilai !== ""
-                    ? fg.nilai
-                    : (fg?.score !== undefined && fg?.score !== null && fg?.score !== ""
-                        ? fg.score
-                        : (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "" ? sub.nilai : ""))));
+          const val = evalItem.type === "assignment"
+            ? resolveAssignmentScore(sub, fg, editedVal)
+            : resolveExamScore(fg, sub, editedVal);
           return val !== undefined && val !== null && val !== "" ? val.toString() : "-";
         });
 
@@ -7044,22 +6955,11 @@ export default function DashboardTeacher() {
         const fg = gradesLookupMap.get(`${stuKey}_${ev.id}`);
         const sub = submissionsLookupMap.get(`${stuKey}_${ev.id}`);
         const cellKey = `${ev.id}_${stu.nisn}`;
-        const isEdited = editedRekapGrades[cellKey] !== undefined;
+        const editedVal = editedRekapGrades[cellKey] !== undefined ? editedRekapGrades[cellKey] : undefined;
 
-        const val = isEdited
-          ? editedRekapGrades[cellKey]
-          : sub?.nilai !== undefined &&
-            sub?.nilai !== null &&
-            sub?.nilai !== "" &&
-            sub?.status === "sudah dinilai"
-          ? sub.nilai
-          : fg?.nilai !== undefined && fg?.nilai !== null && fg?.nilai !== ""
-          ? fg.nilai
-          : fg?.score !== undefined && fg?.score !== null && fg?.score !== ""
-          ? fg.score
-          : sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== ""
-          ? sub.nilai
-          : "";
+        const val = ev.type === "assignment"
+          ? resolveAssignmentScore(sub, fg, editedVal)
+          : resolveExamScore(fg, sub, editedVal);
 
         const hasNum = val !== undefined && val !== null && val !== "" && !isNaN(Number(val));
         const numericVal: number | "-" = hasNum ? Number(val) : "-";
@@ -7263,17 +7163,11 @@ export default function DashboardTeacher() {
           const fg = gradesLookupMap.get(`${stuKey}_${ev.id}`);
           const sub = submissionsLookupMap.get(`${stuKey}_${ev.id}`);
           const cellKey = `${ev.id}_${stu.nisn}`;
-          const isEdited = editedRekapGrades[cellKey] !== undefined;
+          const editedVal = editedRekapGrades[cellKey] !== undefined ? editedRekapGrades[cellKey] : undefined;
 
-          const val = isEdited
-            ? editedRekapGrades[cellKey]
-            : (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "" && sub?.status === "sudah dinilai"
-                ? sub.nilai
-                : (fg?.nilai !== undefined && fg?.nilai !== null && fg?.nilai !== ""
-                    ? fg.nilai
-                    : (fg?.score !== undefined && fg?.score !== null && fg?.score !== ""
-                        ? fg.score
-                        : (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "" ? sub.nilai : ""))));
+          const val = ev.type === "assignment"
+            ? resolveAssignmentScore(sub, fg, editedVal)
+            : resolveExamScore(fg, sub, editedVal);
           const num = val !== undefined && val !== null && val !== "" ? Number(val) : "-";
           if (isApplicable && (num === "-" || isNaN(Number(num)))) {
             missing++;
@@ -7352,17 +7246,11 @@ export default function DashboardTeacher() {
           const fg = gradesLookupMap.get(`${stuKey}_${ev.id}`);
           const sub = submissionsLookupMap.get(`${stuKey}_${ev.id}`);
           const cellKey = `${ev.id}_${stu.nisn}`;
-          const isEdited = editedRekapGrades[cellKey] !== undefined;
+          const editedVal = editedRekapGrades[cellKey] !== undefined ? editedRekapGrades[cellKey] : undefined;
 
-          const val = isEdited
-            ? editedRekapGrades[cellKey]
-            : (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "" && sub?.status === "sudah dinilai"
-                ? sub.nilai
-                : (fg?.nilai !== undefined && fg?.nilai !== null && fg?.nilai !== ""
-                    ? fg.nilai
-                    : (fg?.score !== undefined && fg?.score !== null && fg?.score !== ""
-                        ? fg.score
-                        : (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "" ? sub.nilai : ""))));
+          const val = ev.type === "assignment"
+            ? resolveAssignmentScore(sub, fg, editedVal)
+            : resolveExamScore(fg, sub, editedVal);
           return val !== undefined && val !== null && val !== "" ? Number(val) : "-";
         });
 
@@ -12937,31 +12825,16 @@ export default function DashboardTeacher() {
                                                    ? isAssignmentForClass(col.rawDoc || col, stu.kelas)
                                                    : isExamForClass(col.rawDoc || col, stu.kelas);
 
-                                                 let score: any = "";
                                                  const stuKey = String(stu.nisn || stu.nis || "").trim();
                                                  const fGrade = gradesLookupMap.get(`${stuKey}_${col.id}`);
                                                  const sub = submissionsLookupMap.get(`${stuKey}_${col.id}`) || studentSubs.find(
                                                    (s) =>
                                                      (isSameNisn(s.nisn, stu.nisn) || isSameNisn(s.nis, stu.nisn)) &&
-                                                     (s.assignmentId === col.id || (s.id && s.id.includes(col.id)))
+                                                     doesSubmissionMatchItem(s, String(col.id))
                                                  );
-                                                 if (col.type === "assignment") {
-                                                   if (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "" && sub?.status === "sudah dinilai") {
-                                                     score = sub.nilai;
-                                                   } else if (fGrade?.nilai !== undefined && fGrade?.nilai !== null && fGrade?.nilai !== "") {
-                                                     score = fGrade.nilai;
-                                                   } else if (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "") {
-                                                     score = sub.nilai;
-                                                   }
-                                                 } else {
-                                                   if (fGrade?.nilai !== undefined && fGrade?.nilai !== null && fGrade?.nilai !== "") {
-                                                     score = fGrade.nilai;
-                                                   } else if (fGrade?.score !== undefined && fGrade?.score !== null && fGrade?.score !== "") {
-                                                     score = fGrade.score;
-                                                   } else if (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "") {
-                                                     score = sub.nilai;
-                                                   }
-                                                 }
+                                                 const score = col.type === "assignment"
+                                                   ? resolveAssignmentScore(sub, fGrade)
+                                                   : resolveExamScore(fGrade, sub);
 
                                                  const cellKey = `${col.id}_${stu.nisn}`;
                                                  const isEdited = editedRekapGrades[cellKey] !== undefined;
@@ -13196,31 +13069,12 @@ export default function DashboardTeacher() {
                                               ? isAssignmentForClass(col.rawDoc || col, stu.kelas)
                                               : isExamForClass(col.rawDoc || col, stu.kelas);
 
-                                            let score: any = "";
                                             const stuKey = String(stu.nisn || stu.nis || "").trim();
-                                            // 1. Check finalGradesList (primary source for finalized scores + recovered exam_sessions)
                                             const fGrade = gradesLookupMap.get(`${stuKey}_${col.id}`);
-
-                                            // 2. Check submissionsList
                                             const sub = submissionsLookupMap.get(`${stuKey}_${col.id}`);
-
-                                            if (col.type === "assignment") {
-                                              if (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "" && sub?.status === "sudah dinilai") {
-                                                score = sub.nilai;
-                                              } else if (fGrade?.nilai !== undefined && fGrade?.nilai !== null && fGrade?.nilai !== "") {
-                                                score = fGrade.nilai;
-                                              } else if (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "") {
-                                                score = sub.nilai;
-                                              }
-                                            } else {
-                                              if (fGrade?.nilai !== undefined && fGrade?.nilai !== null && fGrade?.nilai !== "") {
-                                                score = fGrade.nilai;
-                                              } else if (fGrade?.score !== undefined && fGrade?.score !== null && fGrade?.score !== "") {
-                                                score = fGrade.score;
-                                              } else if (sub?.nilai !== undefined && sub?.nilai !== null && sub?.nilai !== "") {
-                                                score = sub.nilai;
-                                              }
-                                            }
+                                            const score = col.type === "assignment"
+                                              ? resolveAssignmentScore(sub, fGrade)
+                                              : resolveExamScore(fGrade, sub);
 
                                             const cellKey = `${col.id}_${stu.nisn}`;
                                             const isEdited = editedRekapGrades[cellKey] !== undefined;
